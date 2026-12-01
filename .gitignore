@@ -1,0 +1,7 @@
+# Deny by default: only the reviewed distribution files may be committed.
+/*
+!/.gitignore
+!/admin-manage.ps1
+!/README.md
+!/README.ru.md
+!/LICENSE

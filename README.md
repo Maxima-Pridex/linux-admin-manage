@@ -1,0 +1,99 @@
+# Linux Admin Manage
+
+[Русская документация](README.ru.md)
+
+Manage personal local Linux administrator accounts on multiple servers from a Windows workstation using PowerShell and OpenSSH. No management agent or permanent management scripts are required on the servers.
+
+**Status:** v3.3.1 — preview. The tool has been developed through practical deployments, but has not undergone a comprehensive compatibility or security audit. Test on a disposable VM before production use.
+
+## Features
+
+- Grant, restore, update and revoke access across a list of hosts, IP addresses or SSH aliases.
+- Dedicated local administrator accounts with SSH public-key authentication and full passwordless sudo (`NOPASSWD: ALL`).
+- Mandatory configurable group name, without a built-in default.
+- Separate active and revoked groups; preserve the account and home directory on revocation.
+- A single local PowerShell data file tracks access per server and records incomplete operations.
+- Verify managed account configuration, compare public-key fingerprints and retry failed servers.
+- Optionally append your own public key to the connected account and save a new SSH profile, with a backup of an existing SSH configuration.
+- Existing unmanaged local users and directory-service users are not adopted or modified.
+
+## Requirements
+
+- Windows with Windows PowerShell 5.1 or PowerShell 7 and the OpenSSH Client (`ssh.exe`, `ssh-keygen.exe`).
+- Linux with Bash, OpenSSH server, systemd, sudo, util-linux and standard account-management utilities; `/etc/ssh/sshd_config.d` and `/etc/sudoers.d` must be supported by the active configurations. SSH must use PAM for managed accounts.
+- An existing trusted SSH connection as root, or an account able to run the required commands with non-interactive sudo (`sudo -n`, including preservation of `SSH_CONNECTION`).
+- An independently available recovery console or administrative session.
+
+Ubuntu and CentOS Stream / RHEL-family systems are the intended targets. Other systems, unusual SSH configurations and older versions are not certified. Directory services such as AD, LDAP, SSSD and Winbind are outside the account-management scope.
+
+## Quick start
+
+1. Save `admin-manage.ps1` in a dedicated local folder. Keep the employee's **public** OpenSSH key (`*.pub`, exactly one key per file) in the same folder. Never request the employee's private key.
+2. Open PowerShell in that folder and run:
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\admin-manage.ps1
+   ```
+
+   This execution-policy option applies to the launched process only. Review the script before running it.
+3. On the first run, enter a unique, dedicated local group name, e.g. `linux-admins`. There is no default. Use a name that is not already assigned to unrelated users. The name is saved in `admin-manage.psd1`.
+4. Select **Grant / restore access**, enter a personal login (e.g. `j.smith`), choose the public key and enter the server list, for example:
+
+   ```text
+   lab-01, lab-02, 192.0.2.10
+   ```
+
+5. Verify the employee can log in separately using their own private key and run `sudo -n id -u` (expected result: `0`). The management script does not perform that end-to-end employee login test.
+
+## Menu
+
+| Action | Description |
+| --- | --- |
+| Grant / restore access | Create a managed local account or restore an eligible managed account. |
+| Update SSH key | Replace the managed employee's `authorized_keys` after confirmation if the key differs. |
+| Revoke access | Revoke managed SSH and sudo access, expire/lock the account and attempt to terminate its processes. |
+| Show registry | Display locally recorded account/server states. |
+| Check access on servers (read-only) | Inspect managed account policy and public keys without changing account access. |
+| Configure my SSH connection / public key | Append your own public key without replacing existing entries; optionally save an SSH profile. |
+
+Failed hosts do not normally stop the batch. Retry only failed hosts if desired. Ctrl+C cancels the run; inspect pending operations before retrying.
+
+## Configuration and registry
+
+`admin-manage.psd1` is generated next to the script and loaded as data with `Import-PowerShellDataFile`. It contains the chosen group, employee logins, key filenames/fingerprints, connection details, per-server states and timestamps. It does not contain passwords or private-key contents.
+
+- `Active`: managed access was verified by configuration inspection.
+- `Revoked`: managed revocation was verified by inspection.
+- `Pending`: a change was started but has not been verified successfully; review it.
+
+Back up the registry securely. It is an operational record, not a discovery system or an authoritative directory. Hosts entered under different aliases may appear as separate records. The registry cannot track access created outside the script. Changing the `Group` setting does not migrate or revoke previously granted access. Use the same group name to manage existing deployments.
+
+For `linux-admins`, the tool uses the groups `linux-admins` and `linux-admin-revoked`. For names not ending in `-admins`, the revoked group is formed by appending `-revoked`.
+
+On Linux the tool creates or uses:
+
+- `/etc/sudoers.d/<group>` — managed sudo policy;
+- `/etc/ssh/sshd_config.d/00-<group>.conf` — managed SSH policy;
+- the user's `.ssh/authorized_keys` — employee key;
+- `/var/log/admin-management.log` — operation log.
+
+It also uses transient runtime files and a lock under `/run`. Existing conflicting configuration or invalid sudo/SSH configuration is a reason to stop the operation on that server; unrelated configuration is not automatically repaired.
+
+## Security and limitations
+
+- **Full sudo is equivalent to root.** Use this tool only for trusted administrators. Revocation is not a guarantee against a previously privileged person who created alternative accounts, keys, services or root processes. Review the host independently after offboarding; rebuild if trust is lost.
+- This is not a privileged access management system or tamper-resistant audit system. A root administrator can modify local logs and policies.
+- The employee key is the managed account's sole intended SSH key. Updating it replaces the account's existing `authorized_keys`; personal-key setup uses a separate append-only workflow. Key updates do not terminate existing sessions.
+- Revocation can stop user-owned processes, including work or services launched by that account. It preserves the account and home directory. It cannot reliably terminate all processes that have already become root.
+- SSH host-key verification remains enabled. Verify unexpected host-key changes through a trusted independent channel; do not blindly remove `known_hosts` entries.
+- Password authentication may require repeated prompts because the tool uses separate SSH connections. Passwords are handled by OpenSSH, not saved by this script.
+- A successful policy check is not proof of actual login or effective access in every network/PAM configuration. Maintain independent recovery access; test both grant and revoke on a lab VM.
+- Protect the local registry, SSH configuration, backups and key files. Never commit them to a public repository.
+
+## Contributing
+
+When reporting a problem, include the script version, PowerShell and OpenSSH versions, Linux distribution and a sanitized error log. Remove real logins, hostnames, addresses, fingerprints and all credentials from reports.
+
+## License
+
+Released under the [MIT License](LICENSE).
