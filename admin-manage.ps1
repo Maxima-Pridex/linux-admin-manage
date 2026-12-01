@@ -1,4 +1,4 @@
-﻿# Linux administrator management v3.4.0 - Windows PowerShell 5.1 / PowerShell 7
+﻿# Linux administrator management v3.4.1-test.4 - Windows PowerShell 5.1 / PowerShell 7
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -571,7 +571,7 @@ function Connect-Profile([string]$Server,$Saved,[switch]$Manual) {
         if (-not (Confirm-Yes 'Use the changed connection parameters?')) { return }
     }
     Write-Host "Connection: ${user}@${hostName}:$port"
-    return [pscustomobject]@{ Target=$target; Options=$opts; HostName=$hostName; User=$user; Port=[string]$port; Known=$profile.Known; Identity=$identity; Server=$Server; Auth='unknown'; LastFailure='' }
+    return [pscustomobject]@{ Target=$target; Options=$opts; HostName=$hostName; User=$user; Port=[string]$port; Known=$profile.Known; Identity=$identity; Server=$Server; Auth='unknown'; LastFailure=''; Session=$null; SessionDebug='' }
 }
 # Optional personal SSH setup. This operates as the authenticated SSH user,
 # never as sudo, and never replaces an existing authorized_keys file.
@@ -615,11 +615,66 @@ function Check-Interrupted([long]$Code) {
 function ConvertTo-WindowsArgument([string]$Argument) {
     return ('"' + ($Argument -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"')
 }
-function Invoke-LoggedSsh($Connection,[string]$Command,[string]$InputCode='') {
+# A sudo password prompt has no newline. Read chunks, not lines, so the
+# prompt is visible immediately while SSH retains the real console input.
+function Invoke-InteractiveSsh([string]$CommandLine) {
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=(Get-Command ssh.exe -CommandType Application | Select-Object -First 1).Source
+    $info.Arguments=$CommandLine
+    $info.UseShellExecute=$false
+    $info.CreateNoWindow=$false
+    $info.RedirectStandardInput=$false
+    $info.RedirectStandardError=$false
+    $info.RedirectStandardOutput=$true
+    $info.StandardOutputEncoding=[Text.Encoding]::UTF8
+    $process=[Diagnostics.Process]::new()
+    $process.StartInfo=$info
+    $started=$false
+    $capture=[Text.StringBuilder]::new()
+    $buffer=New-Object char[] 4096
+    $pending=''; $shown=0
+    try {
+        $started=$process.Start()
+        if (-not $started) { throw 'Could not start SSH.' }
+        while ($true) {
+            $read=$process.StandardOutput.ReadAsync($buffer,0,$buffer.Length)
+            while (-not $read.IsCompleted) { Start-Sleep -Milliseconds 50 }
+            $count=$read.GetAwaiter().GetResult()
+            if ($count -eq 0) { break }
+            $chunk=[string]::new($buffer,0,$count)
+            [void]$capture.Append($chunk)
+            # Stream human-readable output, but retain LAM_ protocol lines only
+            # in the captured response. Do not buffer a partial password prompt.
+            foreach ($part in ($chunk -split '(?<=\n)')) {
+                if (-not $part) { continue }
+                $pending+=$part
+                $complete=$pending.EndsWith("`n")
+                $prefix=$pending.TrimStart([char]13)
+                $protocol=$prefix.StartsWith('LAM_',[StringComparison]::Ordinal)
+                $possible=$prefix.Length -lt 4 -and 'LAM_'.StartsWith($prefix,[StringComparison]::Ordinal)
+                if (-not $protocol -and (-not $possible -or $complete)) {
+                    [Console]::Write($pending.Substring($shown))
+                    $shown=$pending.Length
+                }
+                if ($complete) { $pending=''; $shown=0 }
+            }
+        }
+        while (-not $process.WaitForExit(100)) { Start-Sleep -Milliseconds 50 }
+        $code=$process.ExitCode
+        # A remote PTY can add CR and ANSI CSI sequences to the output.
+        $clean=($capture.ToString() -replace '\x1b\[[0-?]*[ -/]*[@-~]','').Replace("`r",'')
+        return [pscustomobject]@{ Code=$code; Lines=@($clean -split "`n") }
+    } finally {
+        if ($started -and -not $process.HasExited) {
+            try { $process.Kill(); $process.WaitForExit() } catch { }
+        }
+        $process.Dispose()
+    }
+}
+function Invoke-LoggedSsh($Connection,[string]$Command,[string]$InputCode='', [switch]$Interactive) {
     $debugFile=[IO.Path]::GetTempFileName()
     $outputFile=$null
     try {
-        $outputFile=[IO.Path]::GetTempFileName()
         $opts=$Connection.Options; $target=$Connection.Target
         # Disable connection reuse so the debug log reflects actual authentication.
         $logOpts=@('-o','ControlMaster=no','-o','ControlPath=none','-v','-E',$debugFile)
@@ -628,13 +683,21 @@ function Invoke-LoggedSsh($Connection,[string]$Command,[string]$InputCode='') {
             $payload=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($InputCode))
             $Command="printf '%s' '$payload' | base64 -d | ($Command)"
         }
-        $sshArgs=@($logOpts)+@($opts)+@('-T',$target,$Command)
+        $tty='-T'; if ($Interactive) { $tty='-tt' }
+        $sshArgs=@($logOpts)+@($opts)+@($tty,$target,$Command)
         $commandLine=($sshArgs | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' '
         if ($commandLine.Length -gt 30000) { throw 'SSH command exceeds the safe Windows command-line length. No remote command was started.' }
-        # Capture only remote stdout; leave stdin and stderr on the console.
-        $process=Start-Process -FilePath 'ssh.exe' -ArgumentList $commandLine -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outputFile -ErrorAction Stop
-        $code=$process.ExitCode; Check-Interrupted $code
-        $lines=@([IO.File]::ReadAllLines($outputFile,[Text.Encoding]::UTF8))
+        if ($Interactive) {
+            $result=Invoke-InteractiveSsh $commandLine
+            $code=$result.Code; Check-Interrupted $code
+            $lines=@($result.Lines)
+        } else {
+            $outputFile=[IO.Path]::GetTempFileName()
+            # Capture only remote stdout; leave stdin and stderr on the console.
+            $process=Start-Process -FilePath 'ssh.exe' -ArgumentList $commandLine -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outputFile -ErrorAction Stop
+            $code=$process.ExitCode; Check-Interrupted $code
+            $lines=@([IO.File]::ReadAllLines($outputFile,[Text.Encoding]::UTF8))
+        }
         $debug=[IO.File]::ReadAllText($debugFile)
         $auth='unknown'; $failure=''
         if ($debug -match '(?m)(?:Authenticated to .* using "([^"\r\n]+)"|Authentication succeeded \(([^)]+)\))') {
@@ -664,7 +727,7 @@ function Invoke-LoggedSsh($Connection,[string]$Command,[string]$InputCode='') {
             }
         }
         $Connection.Auth=$auth; $Connection.LastFailure=$failure
-        return [pscustomobject]@{ Code=$code; Lines=$lines; Auth=$auth; Failure=$failure }
+        return [pscustomobject]@{ Code=$code; Lines=$lines; Auth=$auth; Failure=$failure; LiveOutput=[bool]$Interactive }
     } finally {
         Remove-Item -LiteralPath $debugFile -Force -ErrorAction SilentlyContinue
         if ($outputFile) { Remove-Item -LiteralPath $outputFile -Force -ErrorAction SilentlyContinue }
@@ -715,9 +778,12 @@ function Read-OwnPublicKey($Connection,$EmployeeKey,[switch]$ChooseManually) {
 function Add-OwnPublicKey($Connection,$key) {
     if (-not $key) { return }
     $opts=$Connection.Options; $target=$Connection.Target
-    $cmd="tr -d '\r' | bash -s -- '$($key.Payload)'"
-    $ErrorActionPreference='Continue'
-    $r=Invoke-LoggedSsh $Connection $cmd $OwnKeyCode
+    if (-not $Connection.Session -or -not $Connection.Session.Ready) { throw 'No authenticated SSH session for personal key setup.' }
+    if ($key.Payload -cnotmatch '^[A-Za-z0-9+/]+={0,2}$') { throw 'Invalid personal key payload.' }
+    # The worker runs the key installer as the original authenticated user.
+    # Do not start a password-authenticated SSH connection just to append a key.
+    Write-SessionLine $Connection.Session "ownkey $($key.Payload)"
+    $r=Read-SessionResponse $Connection.Session 'DONE'
     foreach ($line in $r.Lines) { Write-Host $line }
     if ($r.Code -ne 0) { Write-Warning "Personal key operation failed (exit $($r.Code))."; return }
     # Test the selected fingerprint, rather than merely testing that some key works.
@@ -725,7 +791,7 @@ function Add-OwnPublicKey($Connection,$key) {
     try {
         $testOpts=@('-o','BatchMode=yes','-o','PreferredAuthentications=publickey','-o','ControlMaster=no','-o','ControlPath=none')
         if ($key.PrivatePath) { $testOpts+=@('-i',$key.PrivatePath) }
-        $who=@(& ssh.exe @testOpts @opts -T -v -E $debugFile $target 'id -un')
+        $who=@(& ssh.exe @testOpts @opts -n -T -v -E $debugFile $target 'id -un')
         $code=$LASTEXITCODE; Check-Interrupted $code
         $debug=[IO.File]::ReadAllText($debugFile)
         $accepted=$debug -match ('(?m)Server accepts key: [^\r\n]*' + [regex]::Escape($key.Fingerprint) + '(?=\s|$)')
@@ -798,14 +864,30 @@ function Save-SshProfile($Connection) {
         throw
     } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
 }
+function Test-PersonalPublicKeyLogin($Connection) {
+    $debugFile=[IO.Path]::GetTempFileName()
+    try {
+        $opts=@('-o','BatchMode=yes','-o','PreferredAuthentications=publickey','-o','ControlMaster=no','-o','ControlPath=none')
+        $connectionOpts=$Connection.Options; $target=$Connection.Target
+        $who=@(& ssh.exe @opts @connectionOpts -n -T -v -E $debugFile $target 'id -un')
+        $code=$LASTEXITCODE; Check-Interrupted $code
+        if ($code -ne 0 -or -not @($who | Where-Object { $_ -ceq $Connection.User }).Count) { return $false }
+        $debug=[IO.File]::ReadAllText($debugFile)
+        return ($debug -match '(?m)(Authenticated to .* using "publickey"|Authentication succeeded \(publickey\))')
+    } finally { Remove-Item -LiteralPath $debugFile -Force -ErrorAction SilentlyContinue }
+}
 function Offer-PersonalSetup($Connection,$EmployeeKey,[string]$EmployeeLogin='', [switch]$Explicit) {
     if ($EmployeeLogin -and $Connection.User -eq $EmployeeLogin) { Write-Warning 'Personal key setup skipped for the employee account.'; return }
     if ($script:Registry.Users.ContainsKey($Connection.User)) { Write-Warning 'Personal key setup skipped for a registered managed employee account.'; return }
+    try {
+        if ($Connection.Auth -ne 'publickey' -and (Test-PersonalPublicKeyLogin $Connection)) { $Connection.Auth='publickey' }
+    } catch [System.Management.Automation.PipelineStoppedException] { throw }
+    catch { Write-Warning 'Could not verify passwordless SSH login.' }
     $needKey=$Connection.Auth -ne 'publickey'
     $needProfile=-not $Connection.Known
     if (-not $needKey) { Write-Host '[OK] SSH public-key authentication already works.' }
     elseif ($Connection.Auth -in @('password','keyboard-interactive')) { Write-Host 'SSH used password or interactive authentication.' }
-    else { Write-Host 'SSH public-key authentication could not be confirmed.' }
+    else { Write-Host 'Passwordless SSH public-key login could not be verified.' }
     # Explicit setup can also append another key to an existing working profile.
     $chooseAnother=$Explicit -and -not $needKey -and -not $needProfile
     if (-not $needKey -and -not $needProfile -and -not $chooseAnother) { return }
@@ -850,41 +932,235 @@ function Configure-PersonalConnection {
     $server=(Read-Host 'Server name, IP or SSH alias (0 - back)').Trim()
     if ($server -eq '0') { return }
     if ($server -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]*$') { Write-Warning 'Invalid server name or alias.'; return }
+    $conn=$null
     try {
         $conn=Connect-Profile $server $null
         if (-not $conn) { return }
-        $r=Invoke-LoggedSsh $conn 'id -un'
-        if ($r.Code -eq 255) {
+        try { Open-RemoteSession $conn -PersonalOnly }
+        catch [System.Management.Automation.PipelineStoppedException] { throw }
+        catch {
             $manual=Offer-ManualConnection $conn
-            if ($manual) { $conn=$manual; $r=Invoke-LoggedSsh $conn 'id -un' }
+            if (-not $manual) { throw }
+            $conn=$manual
+            Open-RemoteSession $conn -PersonalOnly
         }
-        if ($r.Code -ne 0 -or -not @($r.Lines | Where-Object { $_ -ceq $conn.User }).Count) { Write-Warning 'Could not verify the SSH login.'; return }
-        Write-Host '[OK] SSH connection established.'
         Offer-PersonalSetup $conn $null -Explicit
     } catch [System.Management.Automation.PipelineStoppedException] { throw }
     catch { Write-Warning $_.Exception.Message }
+    finally { Close-RemoteSession $conn }
 }
 
-function Invoke-Remote($Connection,[string]$Action,[string]$Login,[string]$Token='', [string]$Key='', [switch]$DeferOutput) {
-    # All arguments are fixed tokens, validated names, hex digests or base64. Only public key material is sent.
-    $group=$script:Registry.Group
-    $argsRemote="'$Action' '$Login' '$Token' '$Key' '$group'"
-    $cmd="tr -d '\r' | (if [ `$(id -u) -eq 0 ]; then exec bash -s -- $argsRemote; else exec sudo -n --preserve-env=SSH_CONNECTION bash -s -- $argsRemote; fi)"
-    $r=Invoke-LoggedSsh $Connection $cmd $RemoteCode
-    if (-not $DeferOutput) { foreach ($line in $r.Lines) { if ($line -notmatch '^LAM_') { Write-Host $line } } }
-    return $r
+# An authenticated worker is scoped to one server operation. No remote agent,
+# persistent root shell, password file, or sudoers changes are needed.
+$SessionWorker = @'
+set -u
+umask 077
+export LC_ALL=C
+marker=$1
+ssh_user=$2
+mode=$3
+[[ $ssh_user =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]] || exit 1
+case $mode in
+    admin) [[ $EUID == 0 ]] || exit 1 ;;
+    personal) [[ $(id -un) == "$ssh_user" ]] || exit 1 ;;
+    *) exit 1 ;;
+esac
+printf '%s READY\n' "$marker"
+IFS= read -r code || exit 0
+IFS= read -r own_code || exit 0
+[[ $code =~ ^[A-Za-z0-9+/]+={0,2}$ && $own_code =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || exit 1
+while IFS= read -r request; do
+    [[ $request != QUIT ]] || exit 0
+    if [[ $request == ownkey\ * ]]; then
+        read -r action key extra <<< "$request"
+        [[ -z $extra && $key =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || exit 1
+        # The installer must run with the authenticated SSH user's UID, never
+        # with elevated privileges on a non-root user's home directory.
+        script=$(printf '%s' "$own_code" | base64 -d) || exit 1
+        if [[ $(id -un) == "$ssh_user" ]]; then
+            bash -c "$script" -- "$key" </dev/null
+        elif [[ $EUID == 0 ]]; then
+            runuser -u "$ssh_user" -- /bin/bash -c "$script" -- "$key" </dev/null
+        else
+            exit 1
+        fi
+        status=$?
+    else
+        [[ $mode == admin && $EUID == 0 ]] || exit 1
+        read -r action login token key group extra <<< "$request"
+        [[ -z $extra && -n $group && -n $key && -n $token && -n $login ]] || exit 1
+        case $action in inspect|grant|update|revoke) ;; *) exit 1;; esac
+        [[ $token != - ]] || token=''
+        [[ $key != - ]] || key=''
+        printf '%s' "$code" | base64 -d | bash -s -- "$action" "$login" "$token" "$key" "$group"
+        status=$?
+    fi
+    printf '\n%s DONE %s\n' "$marker" "$status"
+done
+'@
+$SessionWorker=$SessionWorker.Replace("`r",'')
+function Write-SessionLine($Session,[string]$Line) {
+    $bytes=[Text.Encoding]::UTF8.GetBytes($Line+"`n")
+    try {
+        $stream=$Session.Process.StandardInput.BaseStream
+        $stream.Write($bytes,0,$bytes.Length); $stream.Flush()
+    } finally { [Array]::Clear($bytes,0,$bytes.Length) }
 }
-function Inspect-Account($Connection,[string]$Login,[string]$Payload='', [switch]$SetupPersonal,$EmployeeKey) {
-    $r=Invoke-Remote $Connection 'inspect' $Login '' $Payload -DeferOutput:$SetupPersonal
-    if ($SetupPersonal) {
-        # The first inspection also establishes SSH authentication. Offer setup before
-        # handling the employee inspection result, even if the remote command failed.
-        if ($r.Code -eq 0 -or $r.Auth -in @('publickey','password','keyboard-interactive')) {
-            Write-Host '[OK] SSH connection established.'
-            Offer-PersonalSetup $Connection $EmployeeKey $Login
+function Send-SessionPassword($Session) {
+    # sudo -S reads its password from the encrypted SSH channel. Never put it
+    # in an argument, environment variable, transcript, or registry entry.
+    $secret=Read-Host "[sudo] password for $($Session.User)" -AsSecureString
+    $ptr=[IntPtr]::Zero; $chars=$null; $bytes=$null
+    try {
+        $ptr=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
+        $chars=New-Object char[] ($secret.Length+1)
+        for ($i=0; $i -lt $secret.Length; $i++) {
+            $chars[$i]=[char]([int][Runtime.InteropServices.Marshal]::ReadInt16($ptr,2*$i) -band 0xffff)
         }
-        foreach ($line in $r.Lines) { if ($line -notmatch '^LAM_') { Write-Host $line } }
+        $chars[$secret.Length]=[char]10
+        $bytes=[Text.Encoding]::UTF8.GetBytes($chars)
+        $stream=$Session.Process.StandardInput.BaseStream
+        $stream.Write($bytes,0,$bytes.Length); $stream.Flush()
+    } finally {
+        if ($bytes) { [Array]::Clear($bytes,0,$bytes.Length) }
+        if ($chars) { [Array]::Clear($chars,0,$chars.Length) }
+        if ($ptr -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+        if ($secret) { $secret.Dispose() }
     }
+}
+function Read-SessionResponse($Session,[ValidateSet('READY','DONE')][string]$Expected) {
+    $lines=[Collections.Generic.List[string]]::new()
+    $prompt=$Session.Marker+' PASSWORD '
+    $buffer=New-Object char[] 4096
+    while ($true) {
+        # The sudo prompt need not end in a newline. Process it before
+        # waiting for further output, and only during session startup.
+        $index=$Session.Pending.IndexOf($prompt,[StringComparison]::Ordinal)
+        $newline=$Session.Pending.IndexOf("`n",[StringComparison]::Ordinal)
+        if ($Expected -eq 'READY' -and $index -ge 0 -and ($newline -lt 0 -or $index -lt $newline)) {
+            $prefix=$Session.Pending.Substring(0,$index)
+            if ($prefix.Trim()) { Write-Host $prefix }
+            $Session.Pending=$Session.Pending.Substring($index+$prompt.Length)
+            Send-SessionPassword $Session
+            continue
+        }
+        if ($newline -ge 0) {
+            $line=$Session.Pending.Substring(0,$newline).TrimEnd([char]13)
+            $Session.Pending=$Session.Pending.Substring($newline+1)
+            if ($Expected -eq 'READY' -and $line -ceq ($Session.Marker+' READY')) {
+                return [pscustomobject]@{ Code=0; Lines=$lines.ToArray() }
+            }
+            if ($Expected -eq 'DONE' -and $line -cmatch ('^'+[regex]::Escape($Session.Marker)+' DONE ([0-9]{1,3})$')) {
+                $code=[int]$Matches[1]; Check-Interrupted $code
+                return [pscustomobject]@{ Code=$code; Lines=$lines.ToArray() }
+            }
+            if ($line) {
+                $lines.Add($line)
+                if ($Expected -eq 'READY') { Write-Host $line }
+            }
+            continue
+        }
+        $task=$Session.Process.StandardOutput.ReadAsync($buffer,0,$buffer.Length)
+        while (-not $task.IsCompleted) { Start-Sleep -Milliseconds 50 }
+        $count=$task.GetAwaiter().GetResult()
+        if ($count -eq 0) {
+            if ($Session.Pending.Trim()) { Write-Host $Session.Pending }
+            while (-not $Session.Process.WaitForExit(100)) { Start-Sleep -Milliseconds 50 }
+            $code=$Session.Process.ExitCode; Check-Interrupted $code
+            throw "SSH privileged session ended before $Expected (exit $code). No automatic retry of a change."
+        }
+        $Session.Pending+=[string]::new($buffer,0,$count)
+    }
+}
+function Close-RemoteSession($Connection) {
+    if (-not $Connection -or -not $Connection.Session) { return }
+    $s=$Connection.Session; $Connection.Session=$null
+    try {
+        if (-not $s.Process.HasExited) {
+            try {
+                if ($s.Ready) { Write-SessionLine $s 'QUIT' }
+                $s.Process.StandardInput.Close()
+            } catch { }
+            if (-not $s.Process.WaitForExit(2000)) { $s.Process.Kill(); [void]$s.Process.WaitForExit(2000) }
+        }
+    } catch { }
+    finally {
+        # OpenSSH for Windows may hold its debug log exclusively while alive.
+        # Collect authentication diagnostics only after the process has exited.
+        try {
+            if ($s.Process.HasExited) {
+                $Connection.SessionDebug=[IO.File]::ReadAllText($s.DebugFile)
+                if ($Connection.Auth -ne 'publickey' -and $Connection.SessionDebug -match '(?m)(?:Authenticated to .* using "([^"\r\n]+)"|Authentication succeeded \(([^)]+)\))') {
+                    if ($Matches[1]) { $Connection.Auth=$Matches[1] } else { $Connection.Auth=$Matches[2] }
+                }
+            }
+        } catch {
+            # Diagnostics must never turn a completed account operation into a failure.
+            Write-Verbose 'SSH diagnostics unavailable after session closure.'
+        } finally {
+            $s.Process.Dispose()
+            Remove-Item -LiteralPath $s.DebugFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+function Open-RemoteSession($Connection,[switch]$PersonalOnly) {
+    if ($Connection.Session) { return }
+    if ($Connection.User -cnotmatch '^[A-Za-z_][A-Za-z0-9_.-]*$') { throw 'Unsupported SSH login.' }
+    $Connection.SessionDebug=''
+    $Connection.Auth='unknown'
+    $debugFile=[IO.Path]::GetTempFileName()
+    $marker='LAMSESSION_'+[guid]::NewGuid().ToString('N')
+    $worker=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($SessionWorker))
+    # No PTY for the line protocol: no terminal echo or line length limit.
+    # SSH handles its own login prompts; sudo uses a separate masked prompt.
+    $mode='admin'; if ($PersonalOnly) { $mode='personal' }
+    $remote='exec 2>&1; actual=$(id -un) || exit 1; [ "$actual" = ''{2}'' ] || exit 1; worker=$(printf ''%s'' ''{0}'' | base64 -d) || exit 1; if [ ''{3}'' = personal ] || [ "$(id -u)" -eq 0 ]; then exec bash -c "$worker" -- ''{1}'' "$actual" ''{3}''; else exec sudo -S -p ''{1} PASSWORD '' --preserve-env=SSH_CONNECTION bash -c "$worker" -- ''{1}'' "$actual" ''{3}''; fi' -f $worker,$marker,$Connection.User,$mode
+    $argsSsh=@('-o','ControlMaster=no','-o','ControlPath=none','-v','-E',$debugFile)+@($Connection.Options)+@('-T',$Connection.Target,$remote)
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=(Get-Command ssh.exe -CommandType Application | Select-Object -First 1).Source
+    $info.Arguments=($argsSsh | ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' '
+    $info.UseShellExecute=$false; $info.CreateNoWindow=$false
+    $info.RedirectStandardInput=$true; $info.RedirectStandardOutput=$true; $info.RedirectStandardError=$false
+    $info.StandardOutputEncoding=[Text.Encoding]::UTF8
+    $process=[Diagnostics.Process]::new(); $process.StartInfo=$info
+    $started=$false
+    try {
+        $started=$process.Start()
+        if (-not $started) { throw 'Could not start SSH.' }
+        $Connection.Session=[pscustomobject]@{ Process=$process; Marker=$marker; Pending=''; DebugFile=$debugFile; User=$Connection.User; Ready=$false }
+        $null=Read-SessionResponse $Connection.Session 'READY'
+        $Connection.Session.Ready=$true
+        $Connection.LastFailure=''
+        Write-SessionLine $Connection.Session ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($RemoteCode)))
+        Write-SessionLine $Connection.Session ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($OwnKeyCode)))
+        if ($PersonalOnly) { Write-Host '[OK] SSH session established.' }
+        else { Write-Host '[OK] Privileged SSH session established.' }
+    } catch {
+        if ($Connection.Session) { Close-RemoteSession $Connection }
+        else { $process.Dispose(); Remove-Item -LiteralPath $debugFile -Force -ErrorAction SilentlyContinue }
+        $debug=$Connection.SessionDebug
+        if ($debug -match 'REMOTE HOST IDENTIFICATION HAS CHANGED|Offending .* key|Host key for .* has changed') { $Connection.LastFailure='HostKeyChanged'; Write-Warning 'Host key changed. Verify the fingerprint independently.' }
+        elseif ($debug -match 'Host key verification failed') { $Connection.LastFailure='HostKey' }
+        elseif ($debug -match 'Permission denied|Authentication failed|Too many authentication failures|No supported authentication methods') { $Connection.LastFailure='Authentication' }
+        elseif ($debug -match 'timed out|Operation timeout') { $Connection.LastFailure='Timeout' }
+        elseif ($debug -match 'Connection refused|Could not resolve hostname|No route to host|Network is unreachable|Connection reset|Connection closed') { $Connection.LastFailure='Connection' }
+        else { $Connection.LastFailure='Privilege' }
+        throw
+    }
+}
+function Invoke-Remote($Connection,[string]$Action,[string]$Login,[string]$Token='', [string]$Key='', [switch]$DeferOutput) {
+    Open-RemoteSession $Connection
+    $group=$script:Registry.Group
+    $t=$Token; if (-not $t) { $t='-' }
+    $k=$Key; if (-not $k) { $k='-' }
+    if ($Action -cnotmatch '^(inspect|grant|update|revoke)$' -or $Login -cnotmatch '^[a-z_][a-z0-9_.-]*$' -or $t -cnotmatch '^(?:-|[0-9a-f]{64})$' -or $k -cnotmatch '^(?:-|[A-Za-z0-9+/]+={0,2})$' -or $group -cnotmatch '^[a-z_][a-z0-9_-]{0,22}$') { throw 'Invalid remote operation arguments.' }
+    Write-SessionLine $Connection.Session "$Action $Login $t $k $group"
+    $r=Read-SessionResponse $Connection.Session 'DONE'
+    if (-not $DeferOutput) { foreach ($line in $r.Lines) { if ($line -notmatch '^LAM_') { Write-Host $line } } }
+    return [pscustomobject]@{ Code=$r.Code; Lines=$r.Lines; Auth=$Connection.Auth; Failure=''; LiveOutput=$false }
+}
+function Inspect-Account($Connection,[string]$Login,[string]$Payload='') {
+    $r=Invoke-Remote $Connection 'inspect' $Login '' $Payload
     if ($r.Code -ne 0) { throw "Remote inspection failed (exit $($r.Code))." }
     $state=''; $token=''; $origin=''; $same=$false; $health=$false; $fps=@()
     foreach ($line in $r.Lines) {
@@ -921,72 +1197,81 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
     $conn=Connect-Profile $Server $old
     if (-not $conn) { return 'Skipped' }
     $payload=''; if ($Key) { $payload=$Key.Payload }
-    $setupPersonal=$Action -in @('grant','update')
-    try { $check=Inspect-Account $conn $Login $payload -SetupPersonal:$setupPersonal -EmployeeKey $Key }
-    catch [System.Management.Automation.PipelineStoppedException] { throw }
-    catch {
-        $manual=Offer-ManualConnection $conn
-        if (-not $manual) { throw }
-        $conn=$manual
-        $check=Inspect-Account $conn $Login $payload -SetupPersonal:$setupPersonal -EmployeeKey $Key
-    }
-    Write-Host "Account state: $($check.State)"
-    if ($Action -eq 'check') {
-        if ($check.State -eq 'active' -and $check.Healthy -and $check.Fingerprints) {
-            if ($old -and $old.Fingerprint -and $old.Fingerprint -ne $check.Fingerprints) { Write-Warning 'Server key differs from registry.'; return 'Failed' }
-            Write-Host '[OK] Managed policy and key present. This is not a real employee login test.'; return 'OK'
+    try {
+        $setupPersonal=$Action -in @('grant','update')
+        try { $check=Inspect-Account $conn $Login $payload }
+        catch [System.Management.Automation.PipelineStoppedException] { throw }
+        catch {
+            Close-RemoteSession $conn
+            $manual=Offer-ManualConnection $conn
+            if (-not $manual) { throw }
+            $conn=$manual
+            $check=Inspect-Account $conn $Login $payload
         }
-        if ($check.State -eq 'revoked' -and $check.Healthy -and $old -and $old.State -eq 'Revoked') { Write-Host '[OK] Managed access is revoked.'; return 'OK' }
-        if ($check.Origin -eq 'external') { Write-Warning 'Existing non-local account (NSS/directory service); not covered by the local-account policy. Registry not changed.' }
-        else { Write-Warning 'Unexpected account or policy state. Registry not changed.' }
-        return 'Failed'
-    }
-    if ($check.State -eq 'unmanaged') {
-        if ($check.Origin -eq 'external') {
-            Write-Warning 'Existing non-local account (NSS/directory service). Employee account unchanged. Manage its privileges through the appropriate directory policy; local account lifecycle operations are not supported.'
+        Write-Host "Account state: $($check.State)"
+        if ($Action -eq 'check') {
+            if ($check.State -eq 'active' -and $check.Healthy -and $check.Fingerprints) {
+                if ($old -and $old.Fingerprint -and $old.Fingerprint -ne $check.Fingerprints) { Write-Warning 'Server key differs from registry.'; return 'Failed' }
+                Write-Host '[OK] Managed policy and key present. This is not a real employee login test.'; return 'OK'
+            }
+            if ($check.State -eq 'revoked' -and $check.Healthy -and $old -and $old.State -eq 'Revoked') { Write-Host '[OK] Managed access is revoked.'; return 'OK' }
+            if ($check.State -eq 'new') { Write-Warning 'Account does not exist. Registry not changed.' }
+            elseif ($check.Origin -eq 'external') { Write-Warning 'Existing non-local account (NSS/directory service); not covered by the local-account policy. Registry not changed.' }
+            else { Write-Warning 'Unexpected account or policy state. Registry not changed.' }
+            return 'Failed'
+        }
+        if ($check.State -eq 'unmanaged') {
+            if ($check.Origin -eq 'external') {
+                Write-Warning 'Existing non-local account (NSS/directory service). Employee account unchanged. Manage its privileges through the appropriate directory policy; local account lifecycle operations are not supported.'
+            } else {
+                Write-Warning 'Existing unmanaged local account. Employee account unchanged.'
+            }
+            return 'Failed'
+        }
+        if ($setupPersonal) {
+            Offer-PersonalSetup $conn $Key $Login
+        }
+        $op=$Action
+        if ($Action -eq 'revoke') {
+            if ($check.State -eq 'new') { Write-Warning 'Account absent. No revocation performed; review this server manually.'; return 'Failed' }
+            # Revoked accounts may have incomplete cleanup; run idempotent revocation again.
+        } elseif ($check.State -eq 'active') {
+            if (-not $check.Healthy) { Write-Warning 'Managed policy is not healthy. No changes.'; return 'Failed' }
+            if ($check.Same) {
+                Set-Record $Login $Server $conn 'Active' $Key.Fingerprint 'Existing access verified' $Key
+                Write-Host '[OK] Key matches; no changes.'; return 'OK'
+            }
+            Write-Host "New fingerprint: $($Key.Fingerprint)"
+            Write-Warning 'The current authorized_keys file will be replaced.'
+            if (-not (Confirm-Yes "Replace the key for $Login on ${Server}?")) { return 'Skipped' }
+            $op='update'
+        } elseif ($Action -eq 'update') {
+            Write-Warning 'Key update requires an active managed account. Use grant/restore instead.'; return 'Failed'
+        } elseif ($check.State -in @('revoked','quarantine')) {
+            if (-not (Confirm-Yes "Restore access for $Login on ${Server}?")) { return 'Skipped' }
+        }
+        # Persist the intention before mutation, so an interruption cannot hide an uncertain server.
+        $fp=$check.Fingerprints
+        if ($op -ne 'revoke') { $fp=$Key.Fingerprint }
+        Set-Record $Login $Server $conn 'Pending' $fp "$op started; verify if interrupted"
+        $r=Invoke-Remote $conn $op $Login $check.Token $payload
+        if ($r.Code -ne 0) {
+            Set-Record $Login $Server $conn 'Pending' $fp "$op failed (exit $($r.Code)); manual verification needed"
+            Write-Warning "Operation failed (exit $($r.Code)). Continuing with the next server."; return 'Failed'
+        }
+        # Confirm the resulting server state; SSH could be interrupted after applying a change.
+        $after=Inspect-Account $conn $Login $payload
+        if ($op -eq 'revoke') {
+            if ($after.State -ne 'revoked' -or -not $after.Healthy) { throw 'Revocation could not be verified; entry remains pending.' }
+            Set-Record $Login $Server $conn 'Revoked' '' 'Managed revocation verified'
         } else {
-            Write-Warning 'Existing unmanaged local account. Employee account unchanged.'
+            if ($after.State -ne 'active' -or -not $after.Healthy -or -not $after.Same) { throw 'Grant/update could not be verified; entry remains pending.' }
+            Set-Record $Login $Server $conn 'Active' $Key.Fingerprint "$op verified" $Key
         }
-        return 'Failed'
+        return 'OK'
+    } finally {
+        Close-RemoteSession $conn
     }
-    $op=$Action
-    if ($Action -eq 'revoke') {
-        if ($check.State -eq 'new') { Write-Warning 'Account absent. No revocation performed; review this server manually.'; return 'Failed' }
-        # Revoked accounts may have incomplete cleanup; run idempotent revocation again.
-    } elseif ($check.State -eq 'active') {
-        if (-not $check.Healthy) { Write-Warning 'Managed policy is not healthy. No changes.'; return 'Failed' }
-        if ($check.Same) {
-            Set-Record $Login $Server $conn 'Active' $Key.Fingerprint 'Existing access verified' $Key
-            Write-Host '[OK] Key matches; no changes.'; return 'OK'
-        }
-        Write-Host "New fingerprint: $($Key.Fingerprint)"
-        Write-Warning 'The current authorized_keys file will be replaced.'
-        if (-not (Confirm-Yes "Replace the key for $Login on ${Server}?")) { return 'Skipped' }
-        $op='update'
-    } elseif ($Action -eq 'update') {
-        Write-Warning 'Key update requires an active managed account. Use grant/restore instead.'; return 'Failed'
-    } elseif ($check.State -in @('revoked','quarantine')) {
-        if (-not (Confirm-Yes "Restore access for $Login on ${Server}?")) { return 'Skipped' }
-    }
-    # Persist the intention before mutation, so an interruption cannot hide an uncertain server.
-    $fp=$check.Fingerprints
-    if ($op -ne 'revoke') { $fp=$Key.Fingerprint }
-    Set-Record $Login $Server $conn 'Pending' $fp "$op started; verify if interrupted"
-    $r=Invoke-Remote $conn $op $Login $check.Token $payload
-    if ($r.Code -ne 0) {
-        Set-Record $Login $Server $conn 'Pending' $fp "$op failed (exit $($r.Code)); manual verification needed"
-        Write-Warning "Operation failed (exit $($r.Code)). Continuing with the next server."; return 'Failed'
-    }
-    # Confirm the resulting server state; SSH could be interrupted after applying a change.
-    $after=Inspect-Account $conn $Login $payload
-    if ($op -eq 'revoke') {
-        if ($after.State -ne 'revoked' -or -not $after.Healthy) { throw 'Revocation could not be verified; entry remains pending.' }
-        Set-Record $Login $Server $conn 'Revoked' '' 'Managed revocation verified'
-    } else {
-        if ($after.State -ne 'active' -or -not $after.Healthy -or -not $after.Same) { throw 'Grant/update could not be verified; entry remains pending.' }
-        Set-Record $Login $Server $conn 'Active' $Key.Fingerprint "$op verified" $Key
-    }
-    return 'OK'
 }
 function Show-Registry {
     if (-not $script:Registry.Users.Count) { Write-Host 'Registry is empty.'; return }
@@ -1008,7 +1293,7 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (-not $locked) { throw 'Another instance is using this registry.' }
-    Write-Host '=== Linux administrator management v3.4.0 ==='
+    Write-Host '=== Linux administrator management v3.4.1-test.4 ==='
     Write-Host 'Ctrl+C - exit. Employee private keys are never requested or transferred.'
     Init-Registry
     while ($true) {
