@@ -4,7 +4,7 @@
 
 Manage personal local Linux administrator accounts on multiple servers from a Windows workstation using PowerShell and OpenSSH. No management agent or permanent management scripts are required on the servers.
 
-**Status:** v3.3.1 — preview. The tool has been developed through practical deployments, but has not undergone a comprehensive compatibility or security audit. Test on a disposable VM before production use.
+**Status:** v3.4.0 — preview. The tool has been developed through practical deployments, but has not undergone a comprehensive compatibility or security audit. Test on a disposable VM before production use.
 
 ## Features
 
@@ -56,6 +56,8 @@ Ubuntu and CentOS Stream / RHEL-family systems are the intended targets. Other s
 | Check access on servers (read-only) | Inspect managed account policy and public keys without changing account access. |
 | Configure my SSH connection / public key | Append your own public key without replacing existing entries; optionally save an SSH profile. |
 
+For grant/update, personal SSH setup is offered as soon as authentication is confirmed, before acting on the employee inspection result. A new profile and your own key can be configured with one confirmation. Existing working key authentication and profiles require no extra prompts. Read-only checks and revocation do not offer this setup.
+
 Failed hosts do not normally stop the batch. Retry only failed hosts if desired. Ctrl+C cancels the run; inspect pending operations before retrying.
 
 ## Configuration and registry
@@ -77,7 +79,7 @@ On Linux the tool creates or uses:
 - the user's `.ssh/authorized_keys` — employee key;
 - `/var/log/admin-management.log` — operation log.
 
-It also uses transient runtime files and a lock under `/run`. Existing conflicting configuration or invalid sudo/SSH configuration is a reason to stop the operation on that server; unrelated configuration is not automatically repaired.
+It also uses transient runtime files and a lock under `/run`. Existing conflicting configuration or invalid sudo/SSH configuration is a reason to stop the operation on that server; unrelated configuration is not automatically repaired. Before granting access, a temporary comment-only file (if necessary) and the OpenSSH configuration trace are used to check whether the managed SSH configuration is included. This check is conservative and does not reload SSH. If inclusion cannot be confirmed, inspect the global `Include` directives, back up the main configuration and consider adding an explicit include for the managed file. Validate with `sshd -t` and retain independent recovery access. The tool does not edit the main `sshd_config`. Effective employee policy is still checked after group assignment.
 
 ## Security and limitations
 

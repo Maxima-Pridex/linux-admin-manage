@@ -1,4 +1,4 @@
-﻿# Linux administrator management v3.3.1 - Windows PowerShell 5.1 / PowerShell 7
+﻿# Linux administrator management v3.4.0 - Windows PowerShell 5.1 / PowerShell 7
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -44,9 +44,10 @@ SSHFILE=/etc/ssh/sshd_config.d/00-$ACTIVE.conf
 LOG=/var/log/admin-management.log
 SSHD=/usr/sbin/sshd
 TMP=''
+SSH_PROBE=''
 trap 'echo; echo "Interrupted. Check the operation state before retrying."; exit 130' INT
 trap 'exit 143' TERM HUP
-trap '[[ -z $TMP ]] || rm -rf -- "$TMP"' EXIT
+trap '[[ -z $SSH_PROBE ]] || rm -f -- "$SSH_PROBE"; [[ -z $TMP ]] || rm -rf -- "$TMP"' EXIT
 trap 'echo "[ERROR] Line $LINENO. Operation incomplete; check the current state." >&2' ERR
 fail() { echo "[ERROR] $*" >&2; exit 1; }
 log() { printf '%s host=%s actor=%s %s\n' "$(date -Is)" "$(hostname)" "${SUDO_USER:-root}" "$*" >> "$LOG"; }
@@ -70,7 +71,8 @@ init_log() {
 sshd_effective() {
     local u=$1 addr=127.0.0.1 laddr=127.0.0.1 port=22 unused
     if [[ -n ${SSH_CONNECTION:-} ]]; then read -r addr unused laddr port <<< "$SSH_CONNECTION"; fi
-    "$SSHD" -T -C "user=$u,host=$addr,addr=$addr,laddr=$laddr,lport=$port"
+    shift
+    "$SSHD" -T "$@" -C "user=$u,host=$addr,addr=$addr,laddr=$laddr,lport=$port"
 }
 reload_ssh() {
     if systemctl is-active --quiet ssh.service; then systemctl reload ssh.service
@@ -114,6 +116,31 @@ policy_exists() {
     make_policy
     cmp -s "$TMP/sudo" "$SUDOFILE" && cmp -s <(grep -v '^#' "$TMP/ssh") <(grep -v '^#' "$SSHFILE")
 }
+# Preflight the actual Include path before creating or modifying an account.
+# A comment-only probe cannot alter SSH policy. Never reload SSH here.
+preflight_policy() {
+    local conf trace="$TMP/include-trace"
+    secure_dir /etc/sudoers.d; secure_dir /etc/ssh/sshd_config.d
+    if [[ ! -e $SSHFILE && ! -L $SSHFILE ]]; then
+        (set -o noclobber; printf '# Temporary admin-manage Include probe; no settings.\n' > "$SSHFILE") || fail "Cannot create Include probe: $SSHFILE"
+        SSH_PROBE=$SSHFILE
+    else
+        secure_file "$SSHFILE"
+    fi
+    if ! conf=$(sshd_effective root -ddd 2> "$trace"); then
+        cat "$trace" >&2
+        fail 'Cannot evaluate SSH configuration. Accounts unchanged.'
+    fi
+    if [[ -n $SSH_PROBE ]]; then rm -f -- "$SSH_PROBE"; SSH_PROBE=''; fi
+    if ! grep -Fq -- "config $SSHFILE len " "$trace"; then
+        echo "[ERROR] Cannot confirm that sshd reads $SSHFILE. Accounts unchanged." >&2
+        echo "Review the global Include directives in /etc/ssh/sshd_config." >&2
+        echo "After backing up the configuration, consider adding: Include $SSHFILE" >&2
+        echo 'Validate with sshd -t before reloading SSH; keep independent recovery access.' >&2
+        exit 1
+    fi
+    grep -Fxq 'usepam yes' <<< "$conf" || fail 'UsePAM is not enabled. Accounts unchanged.'
+}
 setup_policy() {
     local u=$1 created_ssh=0 created_sudo=0
     secure_dir /etc/sudoers.d; secure_dir /etc/ssh/sshd_config.d
@@ -125,10 +152,20 @@ setup_policy() {
     sshd_effective root > "$TMP/root-before"
     if [[ ! -e $SUDOFILE ]]; then install -m 440 "$TMP/sudo" "$SUDOFILE"; created_sudo=1; fi
     if [[ ! -e $SSHFILE ]]; then install -m 600 "$TMP/ssh" "$SSHFILE"; created_ssh=1; fi
-    if ! { visudo -c >/dev/null && "$SSHD" -t && verify_ssh "$u" && sshd_effective root > "$TMP/root-after" && diff -u <(without_managed_deny "$TMP/root-before") <(without_managed_deny "$TMP/root-after"); }; then
+    local reason=''
+    if ! visudo -c >/dev/null; then reason='sudo configuration validation failed (visudo -c).'
+    elif ! "$SSHD" -t; then reason='SSH configuration validation failed (sshd -t).'
+    elif ! verify_ssh "$u"; then
+        reason="Effective SSH policy for $u does not match the required key-only policy. Check Include, Match and UsePAM."
+        echo "=== Effective SSH settings for $u ===" >&2
+        sshd_effective "$u" | grep -E '^(usepam|authenticationmethods|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authorizedkeysfile|authorizedkeyscommand|denygroups|allowgroups|allowusers|denyusers) ' >&2 || true
+    elif ! sshd_effective root > "$TMP/root-after"; then reason='Cannot evaluate root SSH policy.'
+    elif ! diff -u <(without_managed_deny "$TMP/root-before") <(without_managed_deny "$TMP/root-after"); then reason='The proposed SSH policy would change existing root settings.'
+    fi
+    if [[ -n $reason ]]; then
         (( created_ssh == 0 )) || rm -f -- "$SSHFILE"
         (( created_sudo == 0 )) || rm -f -- "$SUDOFILE"
-        fail 'SSH/sudo policy validation failed. New policy files removed. Check Include, Match and UsePAM.'
+        fail "$reason New policy files removed. Account remains quarantined."
     fi
     if ! reload_ssh; then
         (( created_ssh == 0 )) || rm -f -- "$SSHFILE"
@@ -303,6 +340,7 @@ case $op in
         if [[ -e $SSHFILE || -e $SUDOFILE || -L $SSHFILE || -L $SUDOFILE ]]; then
             policy_exists || fail 'Existing policy files conflict; manual review required.'
         fi
+        preflight_policy
         init_log
         init_groups
         log "ADD_START user=$u"
@@ -657,12 +695,8 @@ function Read-OwnPublicKey($Connection,$EmployeeKey,[switch]$ChooseManually) {
     if (-not (Test-Path -LiteralPath $private -PathType Leaf)) { $private='' }
     return [pscustomobject]@{ File=$file; Fingerprint=$fp; Description=$finger[0]; PrivatePath=$private; Payload=[Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($material)) }
 }
-function Add-OwnPublicKey($Connection,$EmployeeKey,[switch]$ChooseManually) {
-    $key=Read-OwnPublicKey $Connection $EmployeeKey -ChooseManually:$ChooseManually
+function Add-OwnPublicKey($Connection,$key) {
     if (-not $key) { return }
-    Write-Host "Your public key: $($key.File)"
-    Write-Host "Fingerprint: $($key.Description)"
-    if (-not (Confirm-Yes "Append this key to $($Connection.User)@$($Connection.HostName) if absent?")) { return }
     $opts=$Connection.Options; $target=$Connection.Target
     $cmd="tr -d '\r' | bash -s -- '$($key.Payload)'"
     $ErrorActionPreference='Continue'
@@ -750,30 +784,44 @@ function Save-SshProfile($Connection) {
 function Offer-PersonalSetup($Connection,$EmployeeKey,[string]$EmployeeLogin='', [switch]$Explicit) {
     if ($EmployeeLogin -and $Connection.User -eq $EmployeeLogin) { Write-Warning 'Personal key setup skipped for the employee account.'; return }
     if ($script:Registry.Users.ContainsKey($Connection.User)) { Write-Warning 'Personal key setup skipped for a registered managed employee account.'; return }
-    if ($Connection.Auth -eq 'publickey') {
-        Write-Host '[OK] SSH public-key authentication already works.'
-        if ($Explicit -and (Confirm-Yes 'Add another personal public key?')) {
-            try { Add-OwnPublicKey $Connection $EmployeeKey -ChooseManually }
-            catch [System.Management.Automation.PipelineStoppedException] { throw }
-            catch { Write-Warning $_.Exception.Message }
+    $needKey=$Connection.Auth -ne 'publickey'
+    $needProfile=-not $Connection.Known
+    if (-not $needKey) { Write-Host '[OK] SSH public-key authentication already works.' }
+    elseif ($Connection.Auth -in @('password','keyboard-interactive')) { Write-Host 'SSH used password or interactive authentication.' }
+    else { Write-Host 'SSH public-key authentication could not be confirmed.' }
+    # Explicit setup can also append another key to an existing working profile.
+    $chooseAnother=$Explicit -and -not $needKey -and -not $needProfile
+    if (-not $needKey -and -not $needProfile -and -not $chooseAnother) { return }
+    $key=$null
+    if ($needKey -or $chooseAnother) {
+        $key=Read-OwnPublicKey $Connection $EmployeeKey -ChooseManually:$chooseAnother
+        if ($key) {
+            Write-Host "Your public key: $($key.File)"
+            Write-Host "Fingerprint: $($key.Description)"
         }
-    } else {
-        if ($Connection.Auth -in @('password','keyboard-interactive')) { Write-Host 'SSH used password or interactive authentication.' }
-        else { Write-Host 'SSH public-key authentication could not be confirmed.' }
-        # Selecting a key and confirming its append is sufficient; no extra yes/no prompt.
-        try { Add-OwnPublicKey $Connection $EmployeeKey }
+    }
+    $add=$false; $save=$false
+    if ($key -and $needProfile) {
+        # One consent for both operations; profile save remains independent of key installation.
+        $prompt="Append your public key to $($Connection.User)@$($Connection.HostName) and save SSH profile $($Connection.Server)?"
+        if (Confirm-Yes $prompt) { $add=$true; $save=$true }
+    } elseif ($key) {
+        $add=Confirm-Yes "Append this key to $($Connection.User)@$($Connection.HostName) if absent?"
+    } elseif ($needProfile) {
+        $answer=(Read-Host "Save this connection to SSH config as $($Connection.Server)? [Y/n]").Trim()
+        $save= -not $answer -or $answer -match '^[yY]$'
+    }
+    if ($add) {
+        try { Add-OwnPublicKey $Connection $key }
         catch [System.Management.Automation.PipelineStoppedException] { throw }
         catch { Write-Warning $_.Exception.Message }
-        if ($Connection.Auth -ne 'publickey') { Write-Warning 'Subsequent SSH operations may ask for your password again.' }
     }
-    if (-not $Connection.Known) {
-        $save=(Read-Host "Save this connection to SSH config as $($Connection.Server)? [Y/n]").Trim()
-        if (-not $save -or $save -match '^[yY]$') {
-            try { Save-SshProfile $Connection; $Connection.Known=$true }
-            catch [System.Management.Automation.PipelineStoppedException] { throw }
-            catch { Write-Warning $_.Exception.Message }
-        }
+    if ($save) {
+        try { Save-SshProfile $Connection; $Connection.Known=$true }
+        catch [System.Management.Automation.PipelineStoppedException] { throw }
+        catch { Write-Warning $_.Exception.Message }
     }
+    if ($Connection.Auth -ne 'publickey') { Write-Warning 'Subsequent SSH operations may ask for your password again.' }
 }
 function Offer-ManualConnection($Connection) {
     if ($Connection.LastFailure -notin @('Authentication','Timeout','Connection','Unknown')) { return }
@@ -800,17 +848,26 @@ function Configure-PersonalConnection {
     catch { Write-Warning $_.Exception.Message }
 }
 
-function Invoke-Remote($Connection,[string]$Action,[string]$Login,[string]$Token='', [string]$Key='') {
+function Invoke-Remote($Connection,[string]$Action,[string]$Login,[string]$Token='', [string]$Key='', [switch]$DeferOutput) {
     # All arguments are fixed tokens, validated names, hex digests or base64. Only public key material is sent.
     $group=$script:Registry.Group
     $argsRemote="'$Action' '$Login' '$Token' '$Key' '$group'"
     $cmd="tr -d '\r' | (if [ `$(id -u) -eq 0 ]; then exec bash -s -- $argsRemote; else exec sudo -n --preserve-env=SSH_CONNECTION bash -s -- $argsRemote; fi)"
     $r=Invoke-LoggedSsh $Connection $cmd $RemoteCode
-    foreach ($line in $r.Lines) { if ($line -notmatch '^LAM_') { Write-Host $line } }
+    if (-not $DeferOutput) { foreach ($line in $r.Lines) { if ($line -notmatch '^LAM_') { Write-Host $line } } }
     return $r
 }
-function Inspect-Account($Connection,[string]$Login,[string]$Payload='') {
-    $r=Invoke-Remote $Connection 'inspect' $Login '' $Payload
+function Inspect-Account($Connection,[string]$Login,[string]$Payload='', [switch]$SetupPersonal,$EmployeeKey) {
+    $r=Invoke-Remote $Connection 'inspect' $Login '' $Payload -DeferOutput:$SetupPersonal
+    if ($SetupPersonal) {
+        # The first inspection also establishes SSH authentication. Offer setup before
+        # handling the employee inspection result, even if the remote command failed.
+        if ($r.Code -eq 0 -or $r.Auth -in @('publickey','password','keyboard-interactive')) {
+            Write-Host '[OK] SSH connection established.'
+            Offer-PersonalSetup $Connection $EmployeeKey $Login
+        }
+        foreach ($line in $r.Lines) { if ($line -notmatch '^LAM_') { Write-Host $line } }
+    }
     if ($r.Code -ne 0) { throw "Remote inspection failed (exit $($r.Code))." }
     $state=''; $token=''; $origin=''; $same=$false; $health=$false; $fps=@()
     foreach ($line in $r.Lines) {
@@ -847,17 +904,16 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
     $conn=Connect-Profile $Server $old
     if (-not $conn) { return 'Skipped' }
     $payload=''; if ($Key) { $payload=$Key.Payload }
-    try { $check=Inspect-Account $conn $Login $payload }
+    $setupPersonal=$Action -in @('grant','update')
+    try { $check=Inspect-Account $conn $Login $payload -SetupPersonal:$setupPersonal -EmployeeKey $Key }
     catch [System.Management.Automation.PipelineStoppedException] { throw }
     catch {
         $manual=Offer-ManualConnection $conn
         if (-not $manual) { throw }
         $conn=$manual
-        $check=Inspect-Account $conn $Login $payload
+        $check=Inspect-Account $conn $Login $payload -SetupPersonal:$setupPersonal -EmployeeKey $Key
     }
     Write-Host "Account state: $($check.State)"
-    # Personal SSH setup is independent of the employee account origin.
-    if ($Action -in @('grant','update')) { Offer-PersonalSetup $conn $Key $Login }
     if ($Action -eq 'check') {
         if ($check.State -eq 'active' -and $check.Healthy -and $check.Fingerprints) {
             if ($old -and $old.Fingerprint -and $old.Fingerprint -ne $check.Fingerprints) { Write-Warning 'Server key differs from registry.'; return 'Failed' }
@@ -888,12 +944,12 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
         }
         Write-Host "New fingerprint: $($Key.Fingerprint)"
         Write-Warning 'The current authorized_keys file will be replaced.'
-        if (-not (Confirm-Yes "Replace the key for $Login on $Server?")) { return 'Skipped' }
+        if (-not (Confirm-Yes "Replace the key for $Login on ${Server}?")) { return 'Skipped' }
         $op='update'
     } elseif ($Action -eq 'update') {
         Write-Warning 'Key update requires an active managed account. Use grant/restore instead.'; return 'Failed'
     } elseif ($check.State -in @('revoked','quarantine')) {
-        if (-not (Confirm-Yes "Restore access for $Login on $Server?")) { return 'Skipped' }
+        if (-not (Confirm-Yes "Restore access for $Login on ${Server}?")) { return 'Skipped' }
     }
     # Persist the intention before mutation, so an interruption cannot hide an uncertain server.
     $fp=$check.Fingerprints
@@ -935,7 +991,7 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (-not $locked) { throw 'Another instance is using this registry.' }
-    Write-Host '=== Linux administrator management v3.3.1 ==='
+    Write-Host '=== Linux administrator management v3.4.0 ==='
     Write-Host 'Ctrl+C - exit. Employee private keys are never requested or transferred.'
     Init-Registry
     while ($true) {
