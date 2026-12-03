@@ -1,11 +1,10 @@
-﻿# Linux administrator management v3.4.1-test.4 - Windows PowerShell 5.1 / PowerShell 7
+﻿# Linux administrator management v3.5.0-test.1 - Windows PowerShell 5.1 / PowerShell 7
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $KeyDir = $PSScriptRoot
 $RegistryPath = Join-Path $PSScriptRoot 'admin-manage.psd1'
 $script:LastLogin = ''
-$script:LastKey = ''
 Clear-Host
 foreach ($tool in @('ssh.exe','ssh-keygen.exe')) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "Missing $tool. Install the Windows OpenSSH Client." }
@@ -424,10 +423,11 @@ function Save-Registry {
 function Init-Registry {
     if (Test-Path -LiteralPath $RegistryPath) {
         $script:Registry = Import-PowerShellDataFile -LiteralPath $RegistryPath
-        if ($script:Registry.Schema -ne '1' -or $script:Registry.Users -isnot [System.Collections.IDictionary]) { throw 'Unsupported or invalid admin-manage.psd1. Restore the original file.' }
+        if ($script:Registry.Schema -notin @('1','2') -or $script:Registry.Users -isnot [System.Collections.IDictionary]) { throw 'Unsupported or invalid admin-manage.psd1. Restore the original file.' }
         if ($script:Registry.Group -and -not (Valid-Group $script:Registry.Group)) { throw 'Invalid Group in admin-manage.psd1. Correct or remove the Group field.' }
+        if ($script:Registry.Schema -eq '1') { Upgrade-Registry }
     } else {
-        $script:Registry = @{ Schema='1'; Group=''; Users=@{} }
+        $script:Registry = @{ Schema='2'; Group=''; Users=@{} }
     }
     if (-not $script:Registry.Group) {
         if ($script:Registry.Users.Count) { Write-Warning 'Group is missing but the registry contains accounts. Enter the original group to preserve management of existing access.' }
@@ -482,39 +482,129 @@ function Choose-Login([string]$Action) {
     $script:LastLogin=$names[$choice-1]
     return $script:LastLogin
 }
-function Select-Key([string]$Login) {
-    $keys = @(Get-ChildItem -LiteralPath $KeyDir -Filter '*.pub' -File | Sort-Object Name)
-    if (-not $keys.Count) { Write-Warning "No .pub files in $KeyDir."; return }
-    $preferred=$script:LastKey
-    if ($script:Registry.Users.ContainsKey($Login) -and $script:Registry.Users[$Login].KeyFile) { $preferred=$script:Registry.Users[$Login].KeyFile }
-    $default=-1
-    Write-Host 'Public SSH keys:'
-    for ($i=0; $i -lt $keys.Count; $i++) {
-        Write-Host ('{0}. {1}' -f ($i+1),$keys[$i].Name)
-        if ($keys[$i].Name -eq $preferred) { $default=$i+1 }
-    }
-    Write-Host '0. Back'
-    $n=Select-Number 'Select the employee PUBLIC key' $keys.Count $default
-    if ($n -eq 0) { return }
-    $file=$keys[$n-1].FullName
-    $lines=@(Get-Content -LiteralPath $file | Where-Object { $_.Trim() -ne '' })
-    if ($lines.Count -ne 1 -or -not ($lines[0] -cmatch '^\s*(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+([A-Za-z0-9+/]+={0,2})(\s+.*)?$')) {
+# Store only normalized OpenSSH public material; fingerprints are verified by OpenSSH.
+function Convert-EmployeePublicKey([string]$Text) {
+    $lines=@($Text -split '\r?\n' | Where-Object { $_.Trim() })
+    if ($lines.Count -ne 1 -or $lines[0] -cnotmatch '^\s*(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+([A-Za-z0-9+/]+={0,2})(?:\s+.*)?$') {
         Write-Warning 'Expected exactly one OpenSSH public key without options.'; return
     }
-    $material=$Matches[1]+' '+$Matches[3]+"`n"
-    $finger=@(& ssh-keygen.exe -lf $file)
-    if ($LASTEXITCODE -ne 0 -or $finger.Count -ne 1 -or -not ($finger[0] -match '^\d+\s+(SHA256:[A-Za-z0-9+/=]+)\s')) { Write-Warning 'Invalid public key.'; return }
-    $fp=$Matches[1]
-    Write-Host "Selected public key: $($finger[0])"
-    if ($script:Registry.Users.ContainsKey($Login)) {
-        $previous=$script:Registry.Users[$Login]
-        if ($previous.KeyFile -eq $keys[$n-1].Name -and $previous.KeyFingerprint -and $previous.KeyFingerprint -ne $fp) {
-            Write-Warning "The saved key file now has a different fingerprint. Previous: $($previous.KeyFingerprint)"
-            if (-not (Confirm-Yes 'Use this changed public key file?')) { return }
+    $material=$Matches[1]+' '+$Matches[2]
+    $tmp=[IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($tmp,($material+[char]10),[Text.Encoding]::ASCII)
+        $finger=@(& ssh-keygen.exe -lf $tmp 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $finger.Count -ne 1 -or $finger[0] -notmatch '^\d+\s+(SHA256:[A-Za-z0-9+/=]+)\s') {
+            Write-Warning 'Invalid public key.'; return
+        }
+        $fp=$Matches[1]
+        return [pscustomobject]@{ PublicKey=$material; Fingerprint=$fp; Description=$finger[0]; Payload=[Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($material+[char]10)) }
+    } catch [System.Management.Automation.PipelineStoppedException] { throw }
+    catch { Write-Warning 'Could not validate public key.'; return }
+    finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+}
+function Read-EmployeeKeyFile([string]$Path) {
+    if (-not $Path -or $Path -notmatch '\.pub$' -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Write-Warning 'Select an existing .pub file.'; return
+    }
+    try { $contents=Get-Content -LiteralPath $Path -Raw -ErrorAction Stop }
+    catch [System.Management.Automation.PipelineStoppedException] { throw }
+    catch { Write-Warning 'Could not read the public key file.'; return }
+    return (Convert-EmployeePublicKey $contents)
+}
+function Find-EmployeeKeyOwner([string]$Login,[string]$Fingerprint) {
+    foreach ($name in $script:Registry.Users.Keys) {
+        if ($name -eq $Login) { continue }
+        $person=$script:Registry.Users[$name]
+        if ($person.KeyFingerprint -ceq $Fingerprint -or @($person.Servers.Values | Where-Object { $_.Fingerprint -ceq $Fingerprint }).Count) {
+            return $name
         }
     }
-    $script:LastKey=$keys[$n-1].Name
-    return [pscustomobject]@{ File=$script:LastKey; Fingerprint=$fp; Payload=[Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($material)) }
+}
+function Upgrade-Registry {
+    # Never infer a key from a filename alone. Preserve the old fingerprint and
+    # every server record if the original file is missing, invalid or changed.
+    $backup=$RegistryPath+'.schema1.'+[guid]::NewGuid().ToString('N')+'.bak'
+    Copy-Item -LiteralPath $RegistryPath -Destination $backup -ErrorAction Stop
+    foreach ($name in @($script:Registry.Users.Keys)) {
+        $person=$script:Registry.Users[$name]
+        $person.PublicKey=''
+        $key=$null
+        if ($person.KeyFile -and $person.KeyFingerprint -and [IO.Path]::GetFileName($person.KeyFile) -eq $person.KeyFile) {
+            $key=Read-EmployeeKeyFile (Join-Path $KeyDir $person.KeyFile)
+        }
+        if ($key -and $key.Fingerprint -ceq $person.KeyFingerprint -and -not (Find-EmployeeKeyOwner $name $key.Fingerprint)) {
+            $person.PublicKey=$key.PublicKey
+            Write-Host "[OK] Imported public key for $name."
+        } elseif ($person.KeyFingerprint -or $person.KeyFile) {
+            Write-Warning "Public key for $name was not imported. Re-import the correct .pub file when needed. Server records retained."
+        }
+        $person.Remove('KeyFile')
+    }
+    $script:Registry.Schema='2'
+    Save-Registry
+    Write-Host "Registry upgraded to schema 2. Original backup: $backup"
+}
+function Select-Key([string]$Login,[string]$Action) {
+    $person=$null
+    if ($script:Registry.Users.ContainsKey($Login)) { $person=$script:Registry.Users[$Login] }
+    $registered=$null
+    if ($person -and $person.PublicKey) {
+        $registered=Convert-EmployeePublicKey $person.PublicKey
+        if (-not $registered -or $registered.Fingerprint -cne $person.KeyFingerprint) {
+            Write-Warning 'Registered public key does not match its saved fingerprint. Import a verified .pub file.'
+            $registered=$null
+        }
+    }
+    while ($true) {
+        $keys=@(Get-ChildItem -LiteralPath $KeyDir -Filter '*.pub' -File | Sort-Object Name)
+        $default=-1; $offset=0
+        Write-Host "Public SSH key for $Login"
+        if ($registered) {
+            Write-Host "1. Use registered key ($($registered.Description))"
+            $offset=1
+            if ($Action -eq 'grant') { $default=1 }
+        }
+        for ($i=0; $i -lt $keys.Count; $i++) {
+            $n=$i+1+$offset
+            Write-Host ("{0}. {1}" -f $n,$keys[$i].Name)
+            if ($Action -eq 'grant' -and -not $registered -and $keys[$i].Name -eq ($Login+'.pub')) { $default=$n }
+        }
+        $pathChoice=$keys.Count+$offset+1
+        Write-Host "$pathChoice. Enter a public key file path"
+        Write-Host '0. Back'
+        $choice=Select-Number 'Select the employee PUBLIC key' $pathChoice $default
+        if ($choice -eq 0) { return }
+        if ($registered -and $choice -eq 1) {
+            $key=$registered
+        } elseif ($choice -eq $pathChoice) {
+            $file=(Read-Host 'Path to employee .pub file (0 - back)').Trim().Trim('"')
+            if ($file -eq '0') { continue }
+            $key=Read-EmployeeKeyFile $file
+        } else {
+            $key=Read-EmployeeKeyFile $keys[$choice-$offset-1].FullName
+        }
+        if (-not $key) { continue }
+        $owner=Find-EmployeeKeyOwner $Login $key.Fingerprint
+        if ($owner) { Write-Warning "This key is already associated with $owner. Select a different key."; continue }
+        Write-Host "Selected public key: $($key.Description)"
+        if ($person -and $person.KeyFingerprint -and $person.KeyFingerprint -cne $key.Fingerprint) {
+            Write-Warning "This differs from the registered fingerprint: $($person.KeyFingerprint)"
+            if (-not (Confirm-Yes "Use this new public key for $Login?")) { continue }
+        }
+        return $key
+    }
+}
+function Save-SelectedEmployeeKey([string]$Login,$Key) {
+    if (-not $script:Registry.Users.ContainsKey($Login)) {
+        $script:Registry.Users[$Login]=@{ PublicKey=''; KeyFingerprint=''; Servers=@{} }
+    }
+    $person=$script:Registry.Users[$Login]
+    if ($person.PublicKey -cne $Key.PublicKey -or $person.KeyFingerprint -cne $Key.Fingerprint) {
+        $person.PublicKey=$Key.PublicKey
+        $person.KeyFingerprint=$Key.Fingerprint
+        Save-Registry
+        Write-Host "[OK] Public key for $Login saved in the registry."
+    }
 }
 function Choose-Servers([string]$Login,[string]$Action) {
     $known=@()
@@ -1177,10 +1267,9 @@ function Inspect-Account($Connection,[string]$Login,[string]$Payload='') {
 function Get-Record([string]$Login,[string]$Server) {
     if ($script:Registry.Users.ContainsKey($Login) -and $script:Registry.Users[$Login].Servers.ContainsKey($Server)) { return $script:Registry.Users[$Login].Servers[$Server] }
 }
-function Set-Record([string]$Login,[string]$Server,$Connection,[string]$State,[string]$Fingerprint,[string]$Detail,$Key=$null) {
-    if (-not $script:Registry.Users.ContainsKey($Login)) { $script:Registry.Users[$Login]=@{ KeyFile=''; KeyFingerprint=''; Servers=@{} } }
+function Set-Record([string]$Login,[string]$Server,$Connection,[string]$State,[string]$Fingerprint,[string]$Detail) {
+    if (-not $script:Registry.Users.ContainsKey($Login)) { $script:Registry.Users[$Login]=@{ PublicKey=''; KeyFingerprint=''; Servers=@{} } }
     $person=$script:Registry.Users[$Login]
-    if ($Key -and $State -eq 'Active') { $person.KeyFile=$Key.File; $person.KeyFingerprint=$Key.Fingerprint }
     $old=Get-Record $Login $Server
     $r=@{ State=$State; Fingerprint=$Fingerprint; LastAttempt=[DateTime]::UtcNow.ToString('o'); Detail=$Detail; HostName=''; Port=''; SshUser=''; LastGranted=''; LastRevoked='' }
     if ($old) {
@@ -1238,7 +1327,7 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
         } elseif ($check.State -eq 'active') {
             if (-not $check.Healthy) { Write-Warning 'Managed policy is not healthy. No changes.'; return 'Failed' }
             if ($check.Same) {
-                Set-Record $Login $Server $conn 'Active' $Key.Fingerprint 'Existing access verified' $Key
+                Set-Record $Login $Server $conn 'Active' $Key.Fingerprint 'Existing access verified'
                 Write-Host '[OK] Key matches; no changes.'; return 'OK'
             }
             Write-Host "New fingerprint: $($Key.Fingerprint)"
@@ -1266,7 +1355,7 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
             Set-Record $Login $Server $conn 'Revoked' '' 'Managed revocation verified'
         } else {
             if ($after.State -ne 'active' -or -not $after.Healthy -or -not $after.Same) { throw 'Grant/update could not be verified; entry remains pending.' }
-            Set-Record $Login $Server $conn 'Active' $Key.Fingerprint "$op verified" $Key
+            Set-Record $Login $Server $conn 'Active' $Key.Fingerprint "$op verified"
         }
         return 'OK'
     } finally {
@@ -1278,6 +1367,8 @@ function Show-Registry {
     foreach ($name in @($script:Registry.Users.Keys | Sort-Object)) {
         Write-Host "`n$name"
         $person=$script:Registry.Users[$name]
+        if ($person.PublicKey) { Write-Host "  Registered public key: $($person.KeyFingerprint)" }
+        else { Write-Host '  No public key stored; import when needed.' }
         foreach ($server in @($person.Servers.Keys | Sort-Object)) {
             $r=$person.Servers[$server]
             Write-Host ('  {0,-22} {1,-9} {2}  {3}' -f $server,$r.State,$r.LastAttempt,$r.Fingerprint)
@@ -1293,7 +1384,7 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (-not $locked) { throw 'Another instance is using this registry.' }
-    Write-Host '=== Linux administrator management v3.4.1-test.4 ==='
+    Write-Host '=== Linux administrator management v3.5.0-test.1 ==='
     Write-Host 'Ctrl+C - exit. Employee private keys are never requested or transferred.'
     Init-Registry
     while ($true) {
@@ -1311,8 +1402,9 @@ try {
         $action=@{1='grant';2='update';3='revoke';5='check'}[$choice]
         $login=Choose-Login $action; if (-not $login) { continue }
         $key=$null
-        if ($action -in @('grant','update')) { $key=Select-Key $login; if (-not $key) { continue } }
+        if ($action -in @('grant','update')) { $key=Select-Key $login $action; if (-not $key) { continue } }
         $servers=@(Choose-Servers $login $action); if (-not $servers.Count) { continue }
+        if ($key) { Save-SelectedEmployeeKey $login $key }
         if ($action -eq 'revoke') {
             Write-Host "Revoke $login on: $($servers -join ', ')"
             Write-Host 'Managed SSH keys and sudo access will be removed; account and home will be retained. Active user sessions will be terminated where possible.'
