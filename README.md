@@ -4,7 +4,7 @@
 
 Manage personal local Linux administrator accounts on multiple servers from a Windows workstation using PowerShell and OpenSSH. No management agent or permanent management scripts are required on the servers.
 
-**Status:** v3.4.1-test.4 — preview. The tool has been developed through practical deployments, but has not undergone a comprehensive compatibility or security audit. Test on a disposable VM before production use.
+**Status:** v3.5.0-test.1 — preview. The tool has been developed through practical deployments, but has not undergone a comprehensive compatibility or security audit. Test on a disposable VM before production use.
 
 ## Features
 
@@ -30,7 +30,7 @@ Ubuntu and CentOS Stream / RHEL-family systems are the intended targets. Other s
 
 ## Quick start
 
-1. Save `admin-manage.ps1` in a dedicated local folder. Keep the employee's **public** OpenSSH key (`*.pub`, exactly one key per file) in the same folder. Never request the employee's private key.
+1. Save `admin-manage.ps1` in a dedicated local folder. Obtain the employee's **public** OpenSSH key (`*.pub`, exactly one key per file). It may be in the script folder or any other location. Never request the employee's private key.
 2. Open PowerShell in that folder and run:
 
    ```powershell
@@ -85,7 +85,11 @@ To avoid the SSH password prompt on future connections, use **Configure my SSH c
 
 ## Configuration and registry
 
-`admin-manage.psd1` is generated next to the script and loaded as data with `Import-PowerShellDataFile`. It contains the chosen group, employee logins, key filenames/fingerprints, connection details, per-server states and timestamps. It does not contain passwords or private-key contents.
+`admin-manage.psd1` is generated next to the script and loaded as data with `Import-PowerShellDataFile`. It contains the chosen group, employee logins, normalized public keys and fingerprints, connection details, per-server states and timestamps. It does not contain passwords or private-key contents.
+
+For **Grant / restore**, the registered public key is offered by default. If none is registered, a local `<login>.pub` is suggested when available; another local file or any explicit `.pub` path can be selected. **Update SSH key** requires an explicit key choice (the registered key can be selected to finish an interrupted update). The key is validated and saved in the registry after server selection, before any SSH operation. The registered key is the selected key, not proof of installation: each server retains its own state and fingerprint. **Revoke** and **Check** do not require a key file or key selection. Original `.pub` files are never copied, modified or deleted. Own SSH keys stay in their original location.
+
+On first start with a schema 1 registry, the script creates a local `admin-manage.psd1.schema1.*.bak` backup, imports only legacy public keys whose fingerprints match, and upgrades to schema 2. Missing, changed or conflicting keys are reported; existing server records are retained and a correct `.pub` can be imported later. Keep the backup for rollback; older versions cannot open schema 2.
 
 - `Active`: managed access was verified by configuration inspection.
 - `Revoked`: managed revocation was verified by inspection.
