@@ -4,7 +4,7 @@
 
 Manage personal local Linux administrator accounts on multiple servers from a Windows workstation using PowerShell and OpenSSH. No management agent or permanent management scripts are required on the servers.
 
-**Status:** v3.5.0-test.1 — preview. The tool has been developed through practical deployments, but has not undergone a comprehensive compatibility or security audit. Test on a disposable VM before production use.
+**Status:** v3.5.0-test.9 — preview. The tool has been developed through practical deployments, but has not undergone a comprehensive compatibility or security audit. Test on a disposable VM before production use.
 
 ## Features
 
@@ -30,15 +30,15 @@ Ubuntu and CentOS Stream / RHEL-family systems are the intended targets. Other s
 
 ## Quick start
 
-1. Save `admin-manage.ps1` in a dedicated local folder. Obtain the employee's **public** OpenSSH key (`*.pub`, exactly one key per file). It may be in the script folder or any other location. Never request the employee's private key.
+1. Save `linux-admin-manage.ps1` in a dedicated local folder. Obtain the employee's **public** OpenSSH key (`*.pub`, exactly one key per file). It may be in the script folder or any other location. Never request the employee's private key.
 2. Open PowerShell in that folder and run:
 
    ```powershell
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\admin-manage.ps1
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\linux-admin-manage.ps1
    ```
 
    This execution-policy option applies to the launched process only. Review the script before running it.
-3. On the first run, enter a unique, dedicated local group name, e.g. `linux-admins`. There is no default. Use a name that is not already assigned to unrelated users. The name is saved in `admin-manage.psd1`.
+3. On the first run, enter a unique, dedicated local group name, e.g. `linux-admins`. There is no default. Use a name that is not already assigned to unrelated users. The name is saved in `linux-admin-manage.psd1`.
 4. Select **Grant / restore access**, enter a personal login (e.g. `j.smith`), choose the public key and enter the server list, for example:
 
    ```text
@@ -85,11 +85,13 @@ To avoid the SSH password prompt on future connections, use **Configure my SSH c
 
 ## Configuration and registry
 
-`admin-manage.psd1` is generated next to the script and loaded as data with `Import-PowerShellDataFile`. It contains the chosen group, employee logins, normalized public keys and fingerprints, connection details, per-server states and timestamps. It does not contain passwords or private-key contents.
+When upgrading from `admin-manage.ps1`, close the old script and run `linux-admin-manage.ps1` from the same folder. The legacy `admin-manage.psd1` is validated, backed up and renamed automatically. If both registry files exist, startup stops without changing either. Archive the old script to avoid accidentally creating a second registry.
 
-For **Grant / restore**, the registered public key is offered by default. If none is registered, a local `<login>.pub` is suggested when available; another local file or any explicit `.pub` path can be selected. **Update SSH key** requires an explicit key choice (the registered key can be selected to finish an interrupted update). The key is validated and saved in the registry after server selection, before any SSH operation. The registered key is the selected key, not proof of installation: each server retains its own state and fingerprint. **Revoke** and **Check** do not require a key file or key selection. Original `.pub` files are never copied, modified or deleted. Own SSH keys stay in their original location.
+`linux-admin-manage.psd1` is generated next to the script and loaded as data with `Import-PowerShellDataFile`. It contains the chosen group, employee logins, normalized public keys and fingerprints, connection details, per-server states and timestamps. It does not contain passwords or private-key contents.
 
-On first start with a schema 1 registry, the script creates a local `admin-manage.psd1.schema1.*.bak` backup, imports only legacy public keys whose fingerprints match, and upgrades to schema 2. Missing, changed or conflicting keys are reported; existing server records are retained and a correct `.pub` can be imported later. Keep the backup for rollback; older versions cannot open schema 2.
+For **Grant / restore**, the registered public key is offered by default. If none is registered, a local `<login>.pub` is suggested when available; another local file or any explicit `.pub` path can be selected. **Update SSH key** requires an explicit key choice (the registered key can be selected to finish an interrupted update). The key is validated and saved in the registry after a successful server operation. The registered key is the selected key, not proof of installation: each server retains its own state and fingerprint. **Revoke** and **Check** do not require a key file or key selection. Original `.pub` files are never copied, modified or deleted. Own SSH keys stay in their original location.
+
+On first start with a schema 1 registry, the script creates a local `linux-admin-manage.psd1.schema1.*.bak` backup, imports only legacy public keys whose fingerprints match, and upgrades to schema 2. Missing or changed keys are reported; existing server records are retained and a correct `.pub` can be imported later. Keep the backup for rollback; older versions cannot open schema 2.
 
 - `Active`: managed access was verified by configuration inspection.
 - `Revoked`: managed revocation was verified by inspection.
@@ -106,9 +108,11 @@ On Linux the tool creates or uses:
 - the user's `.ssh/authorized_keys` — employee key;
 - `/var/log/admin-management.log` — operation log.
 
-It also uses transient runtime files and a lock under `/run`. Existing conflicting configuration or invalid sudo/SSH configuration is a reason to stop the operation on that server; unrelated configuration is not automatically repaired. Before granting access, a temporary comment-only file (if necessary) and the OpenSSH configuration trace are used to check whether the managed SSH configuration is included. This check is conservative and does not reload SSH. If inclusion cannot be confirmed, inspect the global `Include` directives, back up the main configuration and consider adding an explicit include for the managed file. Validate with `sshd -t` and retain independent recovery access. The tool does not edit the main `sshd_config`. Effective employee policy is still checked after group assignment.
+It also uses transient runtime files and a lock under `/run`. Existing conflicting configuration or invalid sudo/SSH configuration is a reason to stop the operation on that server; unrelated configuration is not automatically repaired. Before granting access, a temporary comment-only file (if necessary) and the OpenSSH configuration trace are used to check whether the managed SSH configuration is included. This check is conservative and does not reload SSH. If inclusion cannot be confirmed, inspect the global `Include` directives, back up the main configuration and consider adding an explicit include for the managed file. Validate with `sshd -t` and retain independent recovery access. For existing simple global `AllowUsers` lists in the main `sshd_config`, the tool can propose changes for the selected employee, with explicit confirmation, backup, validation and rollback. It does not create a new allowlist when none exists or edit firewall rules. Complex policies require manual review. Effective employee policy is still checked after group assignment.
 
 ## Security and limitations
+
+A nonempty local password is reported as a warning, not a failed SSH policy check. Managed SSH access must still use public keys only. New managed accounts have password authentication disabled locally; empty password fields fail the check. Firewall and network restrictions are not audited by the tool.
 
 - **Full sudo is equivalent to root.** Use this tool only for trusted administrators. Revocation is not a guarantee against a previously privileged person who created alternative accounts, keys, services or root processes. Review the host independently after offboarding; rebuild if trust is lost.
 - This is not a privileged access management system or tamper-resistant audit system. A root administrator can modify local logs and policies.
