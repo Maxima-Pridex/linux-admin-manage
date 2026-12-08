@@ -1,4 +1,4 @@
-﻿# Linux administrator management v3.5.0-test.4 - Windows PowerShell 5.1 / PowerShell 7
+﻿# Linux administrator management v3.5.0-test.5 - Windows PowerShell 5.1 / PowerShell 7
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -701,15 +701,6 @@ function Read-EmployeeKeyFile([string]$Path) {
     catch { Write-Warning 'Could not read the public key file.'; return }
     return (Convert-EmployeePublicKey $contents)
 }
-function Find-EmployeeKeyOwner([string]$Login,[string]$Fingerprint) {
-    foreach ($name in $script:Registry.Users.Keys) {
-        if ($name -eq $Login) { continue }
-        $person=$script:Registry.Users[$name]
-        if ($person.KeyFingerprint -ceq $Fingerprint -or @($person.Servers.Values | Where-Object { $_.Fingerprint -ceq $Fingerprint }).Count) {
-            $name
-        }
-    }
-}
 function Upgrade-Registry {
     # Never infer a key from a filename alone. Preserve the old fingerprint and
     # every server record if the original file is missing, invalid or changed.
@@ -722,7 +713,7 @@ function Upgrade-Registry {
         if ($person.KeyFile -and $person.KeyFingerprint -and [IO.Path]::GetFileName($person.KeyFile) -eq $person.KeyFile) {
             $key=Read-EmployeeKeyFile (Join-Path $KeyDir $person.KeyFile)
         }
-        if ($key -and $key.Fingerprint -ceq $person.KeyFingerprint -and -not (Find-EmployeeKeyOwner $name $key.Fingerprint)) {
+        if ($key -and $key.Fingerprint -ceq $person.KeyFingerprint) {
             $person.PublicKey=$key.PublicKey
             Write-Host "[OK] Imported public key for $name."
         } elseif ($person.KeyFingerprint -or $person.KeyFile) {
@@ -749,8 +740,6 @@ function Select-Key([string]$Login,[string]$Action) {
     # Grant/restore never asks to replace an already registered, validated key.
     if ($Action -eq 'grant' -and $registered) {
         Write-Host "Using registered public key for ${Login}: $($registered.Description)"
-        $owners=@(Find-EmployeeKeyOwner $Login $registered.Fingerprint | Sort-Object)
-        if ($owners.Count) { Write-Host "Also registered for: $($owners -join ', '). Server-side duplicate checks still apply." }
         return $registered
     }
     # A missing key can be recovered from another registry entry only when
@@ -809,22 +798,6 @@ function Select-Key([string]$Login,[string]$Action) {
             $key=Read-EmployeeKeyFile $keys[$choice-$offset-1].FullName
         }
         if (-not $key) { continue }
-        $owners=@(Find-EmployeeKeyOwner $Login $key.Fingerprint | Sort-Object)
-        if ($owners.Count) {
-            Write-Warning "This key is also associated with: $($owners -join ', ')"
-            foreach ($owner in $owners) {
-                $other=$script:Registry.Users[$owner]
-                foreach ($server in @($other.Servers.Keys | Sort-Object)) {
-                    $record=$other.Servers[$server]
-                    if ($record.Fingerprint -ceq $key.Fingerprint) {
-                        Write-Host ('  {0} @ {1} ({2})' -f $owner,$server,$record.State)
-                    }
-                }
-            }
-            Write-Host 'Reuse is intended only for alternate logins of the same person on different servers.'
-            Write-Host 'The server rejects duplicate keys among managed local accounts.'
-            if (-not (Confirm-Yes "Confirm these logins belong to the same person and reuse the public key for $Login?")) { continue }
-        }
         Write-Host "Selected public key: $($key.Description)"
         if ($person -and $person.KeyFingerprint -and $person.KeyFingerprint -cne $key.Fingerprint) {
             Write-Warning "This differs from the registered fingerprint: $($person.KeyFingerprint)"
@@ -1724,7 +1697,7 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (-not $locked) { throw 'Another instance is using this registry.' }
-    Write-Host '=== Linux administrator management v3.5.0-test.4 ==='
+    Write-Host '=== Linux administrator management v3.5.0-test.5 ==='
     Write-Host 'Ctrl+C - exit. Employee private keys are never requested or transferred.'
     Init-Registry
     while ($true) {
