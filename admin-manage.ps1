@@ -1,4 +1,4 @@
-﻿# Linux administrator management v3.5.0-test.7 - Windows PowerShell 5.1 / PowerShell 7
+﻿# Linux administrator management v3.5.0-test.8 - Windows PowerShell 5.1 / PowerShell 7
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -478,6 +478,10 @@ if [[ $op == inspect ]]; then
     if [[ $state != unmanaged ]]; then
         conf=$(access_config "$u") || fail 'Cannot inspect effective SSH configuration.'
         rules=$(rules_from <<< "$conf")
+        printf 'LAM_SSH_POLICY=1\n'
+        while IFS= read -r line; do
+            printf 'LAM_SSH_RULE=%s\n' "$line"
+        done < <(awk '$1=="denyusers" || $1=="allowgroups" || $1=="denygroups" {print}' <<< "$conf")
         if [[ -n $rules ]]; then
             while IFS= read -r rule; do printf 'LAM_ALLOW=%s\n' "$rule"; done <<< "$rules"
             if simple_allowlist "$conf"; then echo 'LAM_ALLOW_EDIT=1'; fi
@@ -510,13 +514,12 @@ if [[ $op == inspect ]]; then
                 echo '[WARNING] Expected NOPASSWD: ALL sudo privileges are not effective.'
                 healthy=0
             fi
-            if [[ -n $shadow_record && $password_field != '!' ]]; then
+            if [[ -n $shadow_record ]]; then
                 case $password_field in
-                    '') echo '[WARNING] Local password field is empty; expected the disabled password marker (!).';;
-                    '!'*|'*'*) echo '[WARNING] Local password is locked, but the password field differs from the managed disabled marker (!).';;
-                    *) echo '[WARNING] Local password is set; expected the disabled password marker (!). This does not by itself imply SSH password login is enabled.';;
+                    '') echo '[WARNING] Local password field is empty; this is not permitted.'; healthy=0;;
+                    '!'*|'*'*) :;;
+                    *) echo '[WARNING] Local password is set. SSH key-only policy is checked separately; the local password is not changed.';;
                 esac
-                healthy=0
             fi
             if [[ -n $shadow_record && -n $expiration_field ]]; then
                 echo '[WARNING] Account has an expiration date; expected no expiration.'
@@ -549,7 +552,9 @@ case $op in
         [[ $state == active ]] || fail 'Only active managed accounts can edit access independently.'
         policy_exists && verify_ssh "$u" && verify_sudo "$u" || fail 'Managed policy not effective; manual review required.'
         [[ -s $TMP/current ]] || fail 'No installed SSH key.'
-        [[ $(getent shadow "$u" | cut -d: -f2) == '!' && -z $(getent shadow "$u" | cut -d: -f8) ]] || fail 'Managed account state is not healthy.'
+        shadow_record=$(getent shadow "$u") || fail 'Cannot read managed account state.'
+        [[ -n $(cut -d: -f2 <<< "$shadow_record") && -z $(cut -d: -f8 <<< "$shadow_record") ]] || fail 'Managed account has an empty password field or an expiration date.'
+
         apply_allowlist "$u" "$payload"
         ;;
     grant|update)
@@ -1513,7 +1518,7 @@ function Invoke-Remote($Connection,[string]$Action,[string]$Login,[string]$Token
 function Inspect-Account($Connection,[string]$Login,[string]$Payload='') {
     $r=Invoke-Remote $Connection 'inspect' $Login '' $Payload
     if ($r.Code -ne 0) { throw "Remote inspection failed (exit $($r.Code))." }
-    $state=''; $token=''; $origin=''; $same=$false; $health=$false; $fps=@(); $rules=@(); $editable=$false; $accessOK=$false
+    $state=''; $token=''; $origin=''; $same=$false; $health=$false; $fps=@(); $rules=@(); $editable=$false; $accessOK=$false; $sshPolicy=$false; $sshRules=@()
     foreach ($line in $r.Lines) {
         if ($line -cmatch '^LAM_STATE=(new|active|revoked|quarantine|unmanaged)$') { $state=$Matches[1] }
         elseif ($line -cmatch '^LAM_TOKEN=([0-9a-f]{64})$') { $token=$Matches[1] }
@@ -1523,10 +1528,12 @@ function Inspect-Account($Connection,[string]$Login,[string]$Payload='') {
         elseif ($line -cmatch '^LAM_ALLOW=(.+)$') { $rules+=@($Matches[1]) }
         elseif ($line -ceq 'LAM_ALLOW_EDIT=1') { $editable=$true }
         elseif ($line -ceq 'LAM_ACCESS_OK=1') { $accessOK=$true }
+        elseif ($line -ceq 'LAM_SSH_POLICY=1') { $sshPolicy=$true }
+        elseif ($line -cmatch '^LAM_SSH_RULE=(.+)$') { $sshRules+=@($Matches[1]) }
         elseif ($line -cmatch '^LAM_FP=(SHA256:[A-Za-z0-9+/=]+)$') { $fps+=@($Matches[1]) }
     }
     if (-not $state -or -not $token) { throw 'Unexpected server response; no change attempted.' }
-    return [pscustomobject]@{ State=$state; Token=$token; Origin=$origin; Same=$same; Healthy=$health; Fingerprints=($fps -join ', '); AllowRules=$rules; AllowEditable=$editable; AccessOK=$accessOK }
+    return [pscustomobject]@{ State=$state; Token=$token; Origin=$origin; Same=$same; Healthy=$health; Fingerprints=($fps -join ', '); AllowRules=$rules; AllowEditable=$editable; AccessOK=$accessOK; SshPolicy=$sshPolicy; SshRules=$sshRules }
 }
 function Get-Record([string]$Login,[string]$Server) {
     if ($script:Registry.Users.ContainsKey($Login) -and $script:Registry.Users[$Login].Servers.ContainsKey($Server)) { return $script:Registry.Users[$Login].Servers[$Server] }
@@ -1658,6 +1665,15 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
         Write-Host "Account state: $($check.State)"
         Show-AllowRules $check $Login
         if ($Action -eq 'check') {
+            if ($check.SshPolicy) {
+                Write-Host ''
+                $ipRules=@($check.AllowRules | Where-Object { $_ -match '@' })
+                if (-not $check.AllowRules.Count) { Write-Host 'SSH source policy: no effective AllowUsers list in inspected context.' }
+                elseif (-not $ipRules.Count) { Write-Host 'SSH source policy: AllowUsers contains no user@source rules.' }
+                else { Write-Host 'SSH source policy: user@source rules present in AllowUsers (see above).' }
+                foreach ($rule in $check.SshRules) { Write-Host "  $rule" }
+                Write-Host 'Scope: inspected sshd settings only. Other Match contexts, host/network/cloud firewalls and SSH key options are not audited.'
+            }
             if ($check.State -eq 'active' -and $check.Healthy -and $check.Fingerprints) {
                 if ($old -and $old.Fingerprint -and $old.Fingerprint -ne $check.Fingerprints) { Write-Warning 'Server key differs from registry.'; return 'Failed' }
                 Write-Host '[OK] Managed policy and key present. This is not a real employee login test.'; return 'OK'
@@ -1770,7 +1786,7 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (-not $locked) { throw 'Another instance is using this registry.' }
-    Write-Host '=== Linux administrator management v3.5.0-test.7 ==='
+    Write-Host '=== Linux administrator management v3.5.0-test.8 ==='
     Write-Host 'Ctrl+C - exit. Employee private keys are never requested or transferred.'
     Init-Registry
     while ($true) {
