@@ -1,4 +1,4 @@
-﻿# Linux administrator management v3.5.0-test.5 - Windows PowerShell 5.1 / PowerShell 7
+﻿# Linux administrator management v3.5.0-test.6 - Windows PowerShell 5.1 / PowerShell 7
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -782,7 +782,7 @@ function Select-Key([string]$Login,[string]$Action) {
         }
         if ($Action -eq 'grant' -and $default -lt 0 -and $keys.Count -eq 1 -and $offset -eq 0) { $default=1 }
         $pathChoice=$keys.Count+$offset+1
-        Write-Host "$pathChoice. Enter a public key file path"
+        Write-Host "$pathChoice. Use a public key from another .pub file"
         Write-Host '0. Back'
         $choice=Select-Number 'Select the employee PUBLIC key' $pathChoice $default
         if ($choice -eq 0) { return }
@@ -1502,6 +1502,7 @@ function Set-Record([string]$Login,[string]$Server,$Connection,[string]$State,[s
 }
 function Show-AllowRules($Check,[string]$Login) {
     if (-not $Check.AllowRules.Count) { return }
+    Write-Host ''
     Write-Host 'Existing SSH AllowUsers rules (all listed users and addresses):'
     foreach ($rule in @($Check.AllowRules | Sort-Object -Unique)) {
         $parts=$rule -split '@',2
@@ -1515,60 +1516,80 @@ function Show-AllowRules($Check,[string]$Login) {
 function Select-AllowRules($Check,[string]$Login,[string]$Server) {
     $existing=@($Check.AllowRules | Where-Object { ($_ -split '@',2)[0] -ceq $Login } | Sort-Object -Unique)
     $addresses=@($Check.AllowRules | ForEach-Object { $p=$_ -split '@',2; if ($p.Count -eq 2) { $p[1] } } | Sort-Object -Unique)
-    $selected=@($existing | ForEach-Object { $p=$_ -split '@',2; if ($p.Count -eq 2) { $p[1] } })
-    $unrestricted=$existing -ccontains $Login
-    if ($addresses.Count -eq 0) { $unrestricted=$true }
-    if (-not $existing.Count -and $addresses.Count -eq 1) { $selected=@($addresses[0]) }
+    $allowAny=($addresses.Count -eq 0 -or $existing -ccontains $Login)
+    $defaults=@()
+    if ($allowAny) { $defaults=@('U') }
+    else {
+        for ($i=0; $i -lt $addresses.Count; $i++) {
+            if ($existing -ccontains "$Login@$($addresses[$i])") { $defaults+=@([string]($i+1)) }
+        }
+        if (-not $existing.Count -and $addresses.Count -eq 1) { $defaults=@('1') }
+    }
     while ($true) {
+        Write-Host ''
         Write-Host "Allowed SSH sources for $Login on ${Server}:"
         for ($i=0; $i -lt $addresses.Count; $i++) {
             $address=$addresses[$i]
             $users=@($Check.AllowRules | Where-Object { $_.EndsWith("@$address",[StringComparison]::Ordinal) } | ForEach-Object { ($_ -split '@',2)[0] } | Sort-Object -Unique)
-            $mark=' '; if ($selected -contains $address -and -not $unrestricted) { $mark='x' }
-            Write-Host ('  {0}. [{1}] {2} ({3})' -f ($i+1),$mark,$address,($users -join ', '))
+            $detail='new address'
+            if ($users.Count) { $detail=$users -join ', ' }
+            $current=''
+            if ($existing -ccontains "$Login@$address") { $current=' [currently allowed]' }
+            Write-Host ('  {0}. {1} ({2}){3}' -f ($i+1),$address,$detail,$current)
         }
-        if ($unrestricted) { Write-Host '  [x] Any source (subject to other policy)' }
-        if ($addresses.Count -eq 0 -or $existing -ccontains $Login) { Write-Host '  U. Select unrestricted source' }
+        if ($allowAny) { Write-Host '  U. Any source (subject to other policy)' }
         Write-Host '  N. Add new IP address'
-        Write-Host '  A. Apply selected rules (Enter)'
         Write-Host '  0. Cancel'
-        $choice=(Read-Host 'Toggle numbers (comma-separated), N, U, A or 0').Trim()
+        $prompt='Select IP addresses (comma-separated numbers; N - new IP; 0 - cancel)'
+        if ($allowAny) { $prompt='Select IP addresses (numbers; N - new IP; U - any source; 0 - cancel)' }
+        $default=$defaults -join ','
+        if ($default) { $prompt+=" [$default]" }
+        $choice=(Read-Host $prompt).Trim()
         if ($choice -eq '0') { return }
-        if ($choice -ieq 'n') {
-            $value=(Read-Host 'New IPv4 or IPv6 address (0 - back)').Trim()
-            if ($value -eq '0') { continue }
-            $ip=$null
-            if ($value -notmatch '^(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]+)$' -or -not [Net.IPAddress]::TryParse($value,[ref]$ip)) { Write-Warning 'Enter a literal IPv4 or IPv6 address.'; continue }
-            if ($value -notmatch ':' -and $ip.ToString() -ne $value) { Write-Warning 'Use canonical dotted-decimal IPv4.'; continue }
-            $canonical=$ip.ToString()
-            $known=@($addresses | Where-Object { $parsed=$null; [Net.IPAddress]::TryParse($_,[ref]$parsed) -and $parsed.Equals($ip) })
-            if ($known.Count) { $canonical=$known[0] } else { $addresses+=@($canonical) }
-            $selected=@(($selected+@($canonical)) | Sort-Object -Unique); $unrestricted=$false; continue
+        if (-not $choice) { $choice=$default }
+        $tokens=@($choice -split '[,\s]+' | Where-Object { $_ } | Select-Object -Unique)
+        if (-not $tokens.Count) { Write-Warning 'Select at least one address.'; continue }
+        if ($tokens -contains 'U') {
+            if (-not $allowAny -or $tokens.Count -ne 1) { Write-Warning 'Unrestricted access cannot be combined with IP addresses.'; continue }
+            $desired=@($Login)
+        } else {
+            $valid=$true
+            foreach ($token in $tokens) {
+                if ($token -ieq 'N') { continue }
+                if ($token -notmatch '^[1-9][0-9]{0,5}$' -or [int]$token -gt $addresses.Count) { $valid=$false; break }
+            }
+            if (-not $valid) { Write-Warning 'Invalid selection.'; continue }
+            $selected=@()
+            foreach ($token in $tokens) {
+                if ($token -ine 'N') { $selected+=@($addresses[[int]$token-1]) }
+            }
+            if ($tokens -contains 'N') {
+                while ($true) {
+                    $value=(Read-Host 'New IPv4 or IPv6 address (Enter - finish, 0 - cancel new addresses)').Trim()
+                    if (-not $value) { break }
+                    if ($value -eq '0') { $valid=$false; break }
+                    $ip=$null
+                    if ($value -notmatch '^(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]+)$' -or -not [Net.IPAddress]::TryParse($value,[ref]$ip)) { Write-Warning 'Enter a literal IPv4 or IPv6 address.'; continue }
+                    if ($value -notmatch ':' -and $ip.ToString() -ne $value) { Write-Warning 'Use canonical dotted-decimal IPv4.'; continue }
+                    $canonical=$ip.ToString()
+                    $known=@($addresses | Where-Object { $parsed=$null; [Net.IPAddress]::TryParse($_,[ref]$parsed) -and $parsed.Equals($ip) })
+                    if ($known.Count) { $canonical=$known[0] } else { $addresses+=@($canonical) }
+                    $selected+=@($canonical)
+                }
+                if (-not $valid) { continue }
+            }
+            $desired=@($selected | ForEach-Object { "$Login@$_" } | Sort-Object -Unique)
         }
-        if ($choice -ieq 'u' -and ($addresses.Count -eq 0 -or $existing -ccontains $Login)) { $unrestricted=$true; $selected=@(); continue }
-        if (-not $choice -or $choice -ieq 'a') {
-            $desired=@()
-            if ($unrestricted) { $desired=@($Login) }
-            else { $desired=@($selected | ForEach-Object { "$Login@$_" } | Sort-Object -Unique) }
-            if (-not $desired.Count) { Write-Warning 'Select at least one address; use Revoke to remove all access.'; continue }
-            $add=@($desired | Where-Object { $existing -cnotcontains $_ })
-            $remove=@($existing | Where-Object { $desired -cnotcontains $_ })
-            foreach ($rule in $add) { Write-Host "  + AllowUsers $rule" }
-            foreach ($rule in $remove) { Write-Host "  - AllowUsers $rule" }
-            if (-not $add.Count -and -not $remove.Count) { return [pscustomobject]@{ Changed=$false; Payload='' } }
-            if (-not (Confirm-Yes "Apply only these AllowUsers changes for $Login on ${Server}?")) { continue }
-            return [pscustomobject]@{ Changed=$true; Payload=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($desired -join [char]10))) }
-        }
-        $numbers=@($choice -split '[,\s]+' | Where-Object { $_ })
-        $valid=$true
-        foreach ($number in $numbers) { if ($number -notmatch '^[1-9][0-9]{0,5}$' -or [int]$number -gt $addresses.Count) { $valid=$false; break } }
-        if (-not $valid -or -not $numbers.Count) { Write-Warning 'Invalid selection.'; continue }
-        $unrestricted=$false
-        foreach ($number in @($numbers | Select-Object -Unique)) {
-            $address=$addresses[[int]$number-1]
-            if ($selected -contains $address) { $selected=@($selected | Where-Object { $_ -ne $address }) }
-            else { $selected+=@($address) }
-        }
+        if (-not $desired.Count) { Write-Warning 'Select at least one address; use Revoke to remove all access.'; continue }
+        $add=@($desired | Where-Object { $existing -cnotcontains $_ })
+        $remove=@($existing | Where-Object { $desired -cnotcontains $_ })
+        if (-not $add.Count -and -not $remove.Count) { return [pscustomobject]@{ Changed=$false; Payload='' } }
+        Write-Host ''
+        Write-Host 'Proposed AllowUsers changes:'
+        foreach ($rule in $add) { Write-Host "  + AllowUsers $rule" }
+        foreach ($rule in $remove) { Write-Host "  - AllowUsers $rule" }
+        if (-not (Confirm-Yes "Apply only these AllowUsers changes for $Login on ${Server}?")) { continue }
+        return [pscustomobject]@{ Changed=$true; Payload=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($desired -join [char]10))) }
     }
 }
 function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
@@ -1577,6 +1598,7 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
     if (-not $conn) { return 'Skipped' }
     $payload=''; if ($Key) { $payload=$Key.Payload }
     try {
+        Write-Host ''
         $setupPersonal=$Action -in @('grant','update')
         try { $check=Inspect-Account $conn $Login $payload }
         catch [System.Management.Automation.PipelineStoppedException] { throw }
@@ -1587,6 +1609,7 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
             $conn=$manual
             $check=Inspect-Account $conn $Login $payload
         }
+        Write-Host ''
         Write-Host "Account state: $($check.State)"
         Show-AllowRules $check $Login
         if ($Action -eq 'check') {
@@ -1609,6 +1632,8 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
             return 'Failed'
         }
         if ($setupPersonal) {
+            Write-Host ''
+            Write-Host "Administrator connection (not employee login): $($conn.User)"
             Offer-PersonalSetup $conn $Key $Login
         }
         $op=$Action
@@ -1697,7 +1722,7 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (-not $locked) { throw 'Another instance is using this registry.' }
-    Write-Host '=== Linux administrator management v3.5.0-test.5 ==='
+    Write-Host '=== Linux administrator management v3.5.0-test.6 ==='
     Write-Host 'Ctrl+C - exit. Employee private keys are never requested or transferred.'
     Init-Registry
     while ($true) {
@@ -1713,9 +1738,11 @@ try {
         if ($choice -eq 0) { return }
         if ($choice -eq 4) { Show-Registry; continue }
         $action=@{1='grant';2='update';3='revoke';5='check'}[$choice]
+        Write-Host ''
         $login=Choose-Login $action; if (-not $login) { continue }
         $key=$null
-        if ($action -in @('grant','update')) { $key=Select-Key $login $action; if (-not $key) { continue } }
+        if ($action -in @('grant','update')) { Write-Host ''; $key=Select-Key $login $action; if (-not $key) { continue } }
+        Write-Host ''
         $servers=@(Choose-Servers $login $action); if (-not $servers.Count) { continue }
         if ($action -eq 'revoke') {
             Write-Host "Revoke $login on: $($servers -join ', ')"
