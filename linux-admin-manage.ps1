@@ -1,4 +1,4 @@
-﻿# Linux administrator management v3.5.0-test.9 - Windows PowerShell 5.1 / PowerShell 7
+﻿# Linux administrator management v3.5.0 - Windows PowerShell 5.1 / PowerShell 7
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -1800,7 +1800,7 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (-not $locked) { throw 'Another instance is using this registry.' }
-    Write-Host '=== Linux administrator management v3.5.0-test.9 ==='
+    Write-Host '=== Linux administrator management v3.5.0 ==='
     Write-Host 'Ctrl+C - exit. Employee private keys are never requested or transferred.'
     Init-Registry
     while ($true) {
