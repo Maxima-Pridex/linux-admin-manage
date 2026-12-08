@@ -1,4 +1,4 @@
-﻿# Linux administrator management v3.5.0-test.1 - Windows PowerShell 5.1 / PowerShell 7
+﻿# Linux administrator management v3.5.0-test.3 - Windows PowerShell 5.1 / PowerShell 7
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -89,6 +89,175 @@ verify_ssh() {
     grep -Eq '^authorizedkeysfile (\.ssh/authorized_keys|%h/\.ssh/authorized_keys)$' <<< "$conf" &&
     grep -Fxq 'authorizedkeyscommand none' <<< "$conf" &&
     grep -E '^denygroups ' <<< "$conf" | grep -Eq "(^| )$REVOKED( |$)"
+}
+# Inspect literal AllowUsers addresses without inheriting the operator's IP.
+access_config() {
+    local name=$1 source=${2:-} cfg=${3:-} addr=127.0.0.1 laddr=127.0.0.1 port=22 unused
+    local -a args=()
+    if [[ -n ${SSH_CONNECTION:-} ]]; then read -r addr unused laddr port <<< "$SSH_CONNECTION"; fi
+    [[ -z $source ]] || addr=$source
+    [[ -z $cfg ]] || args=(-f "$cfg")
+    "$SSHD" -T "${args[@]}" -C "user=$name,host=$addr,addr=$addr,laddr=$laddr,lport=$port"
+}
+rules_from() { awk '$1=="allowusers" {for(i=2;i<=NF;i++) print $i}' | LC_ALL=C sort; }
+main_rules() {
+    awk 'tolower($1)=="match" {m=1} tolower($1)=="allowusers" {if(m) bad=1; else for(i=2;i<=NF;i++) print $i} END {if(bad) exit 1}' "$1" | LC_ALL=C sort
+}
+literal_rule() {
+    local rule=$1
+    [[ $rule =~ ^[A-Za-z_][A-Za-z0-9_.-]*(@[0-9A-Fa-f:.]+)?$ ]] || return 1
+    if [[ $rule == *@* ]]; then
+        command -v python3 >/dev/null || return 1
+        python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "${rule#*@}" 2>/dev/null || return 1
+    fi
+    return 0
+}
+simple_allowlist() {
+    local conf=$1 cfg=/etc/ssh/sshd_config direct effective rule
+    [[ -f $cfg && ! -L $cfg && $(stat -c %u "$cfg") == 0 && $(stat -c %h "$cfg") == 1 ]] || return 1
+    (( (8#$(stat -c %a "$cfg") & 0022) == 0 )) || return 1
+    direct=$(main_rules "$cfg") || return 1
+    effective=$(rules_from <<< "$conf")
+    [[ -n $direct && $direct == "$effective" ]] || return 1
+    while IFS= read -r rule; do literal_rule "$rule" || return 1; done <<< "$direct"
+}
+rule_matches() {
+    local pattern=$1 name=$2 addr=$3 p h
+    if [[ $pattern == *@* ]]; then
+        p=${pattern%%@*}; h=${pattern#*@}
+        [[ $p =~ ^[A-Za-z0-9_.?*-]+$ ]] || return 2
+        [[ $name == $p ]] || return 1
+        [[ $h =~ ^[0-9A-Fa-f:.]+$ ]] || return 2
+        command -v python3 >/dev/null || return 2
+        python3 -c 'import ipaddress,sys
+try: sys.exit(0 if ipaddress.ip_address(sys.argv[1]) == ipaddress.ip_address(sys.argv[2]) else 1)
+except ValueError: sys.exit(2)' "$h" "$addr" 2>/dev/null
+    else
+        [[ $pattern =~ ^[A-Za-z0-9_.?*-]+$ ]] || return 2
+        [[ $name == $pattern ]]
+    fi
+}
+# Simulate the active state, excluding only the managed quarantine group.
+access_at() {
+    local name=$1 source=$2 cfg=${3:-} conf rule kind group rc matched unknown present actual=127.0.0.1
+    local -a groups=()
+    if [[ -n ${SSH_CONNECTION:-} ]]; then read -r actual _ <<< "$SSH_CONNECTION"; fi
+    [[ -z $source ]] || actual=$source
+    conf=$(access_config "$name" "$source" "$cfg") || return 1
+    read -r -a groups <<< "$(id -nG "$name")" || return 1
+    for rule in 'authenticationmethods publickey' 'pubkeyauthentication yes' 'passwordauthentication no' 'usepam yes' 'authorizedkeyscommand none'; do
+        grep -Fxq "$rule" <<< "$conf" || return 1
+    done
+    grep -Eq '^(kbdinteractiveauthentication|challengeresponseauthentication) no$' <<< "$conf" || return 1
+    grep -Eq '^authorizedkeysfile (\.ssh/authorized_keys|%h/\.ssh/authorized_keys)$' <<< "$conf" || return 1
+    grep -E '^denygroups ' <<< "$conf" | grep -Eq "(^| )$REVOKED( |$)" || return 1
+    for kind in denyusers denygroups allowusers allowgroups; do
+        matched=0; unknown=0; present=0
+        while IFS= read -r rule; do
+            [[ -n $rule ]] || continue
+            present=1
+            if [[ $kind == *users ]]; then
+                if rule_matches "$rule" "$name" "$actual"; then matched=1
+                else rc=$?; if [[ $rc != 1 ]]; then unknown=1; fi; fi
+            else
+                for group in "${groups[@]}"; do
+                    [[ $group != "$REVOKED" ]] || continue
+                    if [[ ! $rule =~ ^[A-Za-z0-9_.?*-]+$ ]]; then unknown=1; continue; fi
+                    if [[ $group == $rule ]]; then matched=1; fi
+                done
+            fi
+        done < <(awk -v k="$kind" '$1==k {for(i=2;i<=NF;i++) print $i}' <<< "$conf")
+        if [[ $kind == deny* ]]; then
+            (( !matched && !unknown )) || return 1
+        elif (( present && !matched )); then return 1
+        fi
+    done
+    return 0
+}
+access_ok() {
+    local name=$1 conf source rule found=0 bad=0 rules
+    conf=$(access_config "$name") || return 1
+    rules=$(rules_from <<< "$conf")
+    if [[ -z $rules ]]; then access_at "$name" ''; return; fi
+    while IFS= read -r rule; do
+        [[ ${rule%%@*} == "$name" ]] || continue
+        found=1; source=''
+        if [[ $rule == *@* ]]; then
+            if ! literal_rule "$rule"; then bad=1; continue; fi
+            source=${rule#*@}
+        fi
+        if ! access_at "$name" "$source"; then bad=1; fi
+    done <<< "$rules"
+    if (( !found )); then access_at "$name" ''; return; fi
+    (( !bad ))
+}
+apply_allowlist() {
+    local name=$1 payload=$2 cfg=/etc/ssh/sshd_config conf rule old desired other expected candidate backup person source before after
+    conf=$(access_config "$name") || fail 'Cannot inspect SSH access policy.'
+    simple_allowlist "$conf" || fail 'AllowUsers is not a simple global list in sshd_config; manual review required.'
+    old=$(main_rules "$cfg") || fail 'Cannot read global AllowUsers.'
+    desired=$(printf '%s' "$payload" | base64 -d) || fail 'Invalid access payload.'
+    [[ -n $desired ]] || fail 'At least one access rule is required. Use revoke to remove all access.'
+    while IFS= read -r rule; do
+        literal_rule "$rule" && [[ ${rule%%@*} == "$name" ]] || fail 'Invalid selected access rule.'
+        if [[ $rule == "$name" ]]; then
+            if grep -q '@' <<< "$old" && ! grep -Fxq "$name" <<< "$old"; then fail 'Cannot grant unrestricted access in an IP-restricted policy.'; fi
+            [[ $desired == "$name" ]] || fail 'Do not combine unrestricted and IP-specific access.'
+        fi
+    done <<< "$desired"
+    desired=$(sort -u <<< "$desired")
+    other=$(awk -v u="$name" '{split($0,a,"@"); if(a[1]!=u) print}' <<< "$old")
+    expected=$(printf '%s\n%s\n' "$other" "$desired" | sed '/^$/d' | sort)
+    if [[ $old == "$expected" ]]; then echo '[OK] AllowUsers entries unchanged.'; return 0; fi
+    "$SSHD" -t || fail 'Existing SSH configuration is invalid.'
+    backup=$(mktemp /etc/ssh/sshd_config.admin-manage-backup.XXXXXXXX)
+    cp -a -- "$cfg" "$backup" || fail 'Cannot back up SSH configuration.'
+    candidate=$(mktemp /etc/ssh/.admin-manage-candidate.XXXXXXXX)
+    cp -a -- "$backup" "$candidate" || { rm -f -- "$candidate"; fail 'Cannot stage SSH configuration.'; }
+    if ! awk -v u="$name" -v selected="$desired" '
+        tolower($1)=="match" {m=1}
+        !m && tolower($1)=="allowusers" {
+            if(!added) {n=split(selected,a,"\n"); for(i=1;i<=n;i++) print "AllowUsers " a[i]; added=1}
+            changed=0; out=$1
+            for(i=2;i<=NF;i++) {split($i,b,"@"); if(b[1]==u) changed=1; else out=out " " $i}
+            if(!changed) print $0; else if(out!=$1) print out
+            next
+        }
+        {print}
+        END {if(!added) exit 1}' "$backup" > "$TMP/sshd-proposed" ||
+       ! cat "$TMP/sshd-proposed" > "$candidate" ||
+       ! "$SSHD" -t -f "$candidate"; then
+        rm -f -- "$candidate"; fail 'Candidate validation failed; live configuration unchanged.'
+    fi
+    for person in root "$name"; do
+        while IFS= read -r source; do
+            if ! before=$(access_config "$person" "$source") ||
+               ! after=$(access_config "$person" "$source" "$candidate") ||
+               [[ $(rules_from <<< "$before") != "$old" ]] ||
+               [[ $(rules_from <<< "$after") != "$expected" ]] ||
+               ! diff -u <(sed '/^allowusers /d' <<< "$before") <(sed '/^allowusers /d' <<< "$after"); then
+                rm -f -- "$candidate"; fail 'Effective configuration differs unexpectedly; live configuration unchanged.'
+            fi
+        done < <(printf '\n'; awk -F@ 'NF==2 {print $2}' <<< "$desired")
+    done
+    while IFS= read -r rule; do
+        source=''; if [[ $rule == *@* ]]; then source=${rule#*@}; fi
+        if ! access_at "$name" "$source" "$candidate"; then
+            rm -f -- "$candidate"; fail "Selected access $rule is blocked by another SSH restriction."
+        fi
+    done <<< "$desired"
+    if ! cmp -s "$cfg" "$backup"; then rm -f -- "$candidate"; fail 'SSH configuration changed during validation; retry.'; fi
+    init_log
+    log "ALLOW_EDIT_START user=$name backup=$backup"
+    mv -Tf -- "$candidate" "$cfg" || fail 'Cannot install validated SSH configuration.'
+    if ! "$SSHD" -t || ! reload_ssh; then
+        candidate=$(mktemp /etc/ssh/.admin-manage-rollback.XXXXXXXX)
+        cp -a -- "$backup" "$candidate" && mv -Tf -- "$candidate" "$cfg" || fail "Rollback failed; restore $backup manually."
+        "$SSHD" -t && reload_ssh || fail "SSH reload failed after rollback; backup: $backup"
+        fail 'SSH reload failed; original configuration restored.'
+    fi
+    log "ALLOW_EDIT_OK user=$name backup=$backup"
+    echo "[OK] AllowUsers updated only for $name. Backup: $backup"
 }
 verify_deny() { sshd_effective "$1" | grep -E '^denygroups ' | grep -Eq "(^| )$REVOKED( |$)"; }
 without_managed_deny() {
@@ -226,7 +395,7 @@ key_material() {
     # Options or additional unrecognized lines must not be silently treated as identical.
     awk 'NF && $1 !~ /^#/ {if ($1 ~ /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)$/ && $2 ~ /^[A-Za-z0-9+\/=]+$/) print $1 " " $2; else print "UNRECOGNIZED:" $0}' "$1" | sort -u
 }
-state_token() { { printf '%s\n' "$1"; sha256sum < "$TMP/current"; } | sha256sum | awk '{print $1}'; }
+state_token() { { printf '%s\n' "$1"; sha256sum < "$TMP/current"; sha256sum < /etc/ssh/sshd_config; access_config "$u" | sha256sum; } | sha256sum | awk '{print $1}'; }
 load_state() {
     state=$(state_of "$u")
     : > "$TMP/current"
@@ -279,7 +448,7 @@ check_duplicate() {
     done < /etc/passwd
 }
 require_root
-op=${1:-}; u=${2:-}; expected=${3:-}; payload=${4:-}
+op=${1:-}; u=${2:-}; expected=${3:-}; payload=${4:-}; access_payload=${6:-}
 if [[ $op == list ]]; then
     printf 'LAM_HOST=%s\n' "$(hostname)"
     while IFS=: read -r name unused uid gid rest; do
@@ -302,8 +471,20 @@ if [[ $op == inspect ]]; then
         key_ids "$TMP/current" | while read -r fp; do printf 'LAM_FP=%s\n' "$fp"; done
         ssh-keygen -lf "$TMP/current" || echo 'Some key entries were not recognized.'
     fi
+    if [[ $state != unmanaged ]]; then
+        conf=$(access_config "$u") || fail 'Cannot inspect effective SSH configuration.'
+        rules=$(rules_from <<< "$conf")
+        if [[ -n $rules ]]; then
+            while IFS= read -r rule; do printf 'LAM_ALLOW=%s\n' "$rule"; done <<< "$rules"
+            if simple_allowlist "$conf"; then echo 'LAM_ALLOW_EDIT=1'; fi
+        fi
+        if [[ $state == active ]]; then
+            if access_ok "$u"; then echo 'LAM_ACCESS_OK=1'
+            else echo '[WARNING] SSH access restrictions or source-specific key-only policy could not be verified.'; fi
+        fi
+    fi
     if [[ $state == active ]]; then
-        if policy_exists && verify_ssh "$u" && verify_sudo "$u" && [[ $(getent shadow "$u" | cut -d: -f2) == '!' ]] && [[ -z $(getent shadow "$u" | cut -d: -f8) ]]; then echo 'LAM_HEALTH=1'; else echo 'LAM_HEALTH=0'; fi
+        if access_ok "$u" && policy_exists && verify_ssh "$u" && verify_sudo "$u" && [[ $(getent shadow "$u" | cut -d: -f2) == '!' ]] && [[ -z $(getent shadow "$u" | cut -d: -f8) ]]; then echo 'LAM_HEALTH=1'; else echo 'LAM_HEALTH=0'; fi
     elif [[ $state == revoked ]]; then
         if policy_exists && verify_deny "$u" && [[ $(getent shadow "$u" | cut -d: -f8) == 0 ]] && [[ ! -s $TMP/current ]] && ! sudo -n -l -U "$u" >/dev/null 2>&1 && ! pgrep -u "$(id -u "$u")" >/dev/null 2>&1; then echo 'LAM_HEALTH=1'; else echo 'LAM_HEALTH=0'; fi
     fi
@@ -319,6 +500,13 @@ fi
 if [[ ${SUDO_USER:-} == "$u" || $(logname 2>/dev/null || true) == "$u" ]]; then fail 'Cannot modify the current session account. Connect independently as root.'; fi
 if [[ $state != new && $(cat /proc/self/loginuid 2>/dev/null || true) == "$(id -u "$u")" ]]; then fail 'Cannot modify the current session account.'; fi
 case $op in
+    access)
+        [[ $state == active ]] || fail 'Only active managed accounts can edit access independently.'
+        policy_exists && verify_ssh "$u" && verify_sudo "$u" || fail 'Managed policy not effective; manual review required.'
+        [[ -s $TMP/current ]] || fail 'No installed SSH key.'
+        [[ $(getent shadow "$u" | cut -d: -f2) == '!' && -z $(getent shadow "$u" | cut -d: -f8) ]] || fail 'Managed account state is not healthy.'
+        apply_allowlist "$u" "$payload"
+        ;;
     grant|update)
         validate_new_key "$payload"
         check_duplicate
@@ -353,6 +541,8 @@ case $op in
         write_keys "$u" "$TMP/new" || fail 'Cannot install key; account remains quarantined.'
         chage -E -1 -I -1 -M -1 "$u"
         verify_sudo "$u" || fail 'NOPASSWD ALL not effective; account remains quarantined.'
+        if [[ -n $access_payload ]]; then apply_allowlist "$u" "$access_payload"; fi
+        access_ok "$u" || fail 'SSH access cannot be verified; account remains quarantined. Review access restrictions.'
         gpasswd -d "$u" "$REVOKED" >/dev/null
         log "ADD_OK user=$u fingerprint=$(key_ids "$TMP/new")"
         echo "[OK] Access granted for $u. Verify a separate SSH login and sudo -n id -u."
@@ -1077,12 +1267,13 @@ while IFS= read -r request; do
         status=$?
     else
         [[ $mode == admin && $EUID == 0 ]] || exit 1
-        read -r action login token key group extra <<< "$request"
-        [[ -z $extra && -n $group && -n $key && -n $token && -n $login ]] || exit 1
-        case $action in inspect|grant|update|revoke) ;; *) exit 1;; esac
+        read -r action login token key group access extra <<< "$request"
+        [[ -z $extra && -n $group && -n $key && -n $token && -n $login && $access =~ ^(-|[A-Za-z0-9+/]+={0,2})$ ]] || exit 1
+        case $action in inspect|grant|update|revoke|access) ;; *) exit 1;; esac
         [[ $token != - ]] || token=''
         [[ $key != - ]] || key=''
-        printf '%s' "$code" | base64 -d | bash -s -- "$action" "$login" "$token" "$key" "$group"
+        [[ $access != - ]] || access=''
+        printf '%s' "$code" | base64 -d | bash -s -- "$action" "$login" "$token" "$key" "$group" "$access"
         status=$?
     fi
     printf '\n%s DONE %s\n' "$marker" "$status"
@@ -1238,13 +1429,15 @@ function Open-RemoteSession($Connection,[switch]$PersonalOnly) {
         throw
     }
 }
-function Invoke-Remote($Connection,[string]$Action,[string]$Login,[string]$Token='', [string]$Key='', [switch]$DeferOutput) {
+function Invoke-Remote($Connection,[string]$Action,[string]$Login,[string]$Token='', [string]$Key='', [switch]$DeferOutput, [string]$AccessPayload='') {
     Open-RemoteSession $Connection
     $group=$script:Registry.Group
     $t=$Token; if (-not $t) { $t='-' }
     $k=$Key; if (-not $k) { $k='-' }
-    if ($Action -cnotmatch '^(inspect|grant|update|revoke)$' -or $Login -cnotmatch '^[a-z_][a-z0-9_.-]*$' -or $t -cnotmatch '^(?:-|[0-9a-f]{64})$' -or $k -cnotmatch '^(?:-|[A-Za-z0-9+/]+={0,2})$' -or $group -cnotmatch '^[a-z_][a-z0-9_-]{0,22}$') { throw 'Invalid remote operation arguments.' }
-    Write-SessionLine $Connection.Session "$Action $Login $t $k $group"
+    if ($Action -cnotmatch '^(inspect|grant|update|revoke|access)$' -or $Login -cnotmatch '^[a-z_][a-z0-9_.-]*$' -or $t -cnotmatch '^(?:-|[0-9a-f]{64})$' -or $k -cnotmatch '^(?:-|[A-Za-z0-9+/]+={0,2})$' -or $group -cnotmatch '^[a-z_][a-z0-9_-]{0,22}$') { throw 'Invalid remote operation arguments.' }
+    $a=$AccessPayload; if (-not $a) { $a='-' }
+    if ($a -cnotmatch '^(?:-|[A-Za-z0-9+/]+={0,2})$') { throw 'Invalid access payload.' }
+    Write-SessionLine $Connection.Session "$Action $Login $t $k $group $a"
     $r=Read-SessionResponse $Connection.Session 'DONE'
     if (-not $DeferOutput) { foreach ($line in $r.Lines) { if ($line -notmatch '^LAM_') { Write-Host $line } } }
     return [pscustomobject]@{ Code=$r.Code; Lines=$r.Lines; Auth=$Connection.Auth; Failure=''; LiveOutput=$false }
@@ -1252,17 +1445,20 @@ function Invoke-Remote($Connection,[string]$Action,[string]$Login,[string]$Token
 function Inspect-Account($Connection,[string]$Login,[string]$Payload='') {
     $r=Invoke-Remote $Connection 'inspect' $Login '' $Payload
     if ($r.Code -ne 0) { throw "Remote inspection failed (exit $($r.Code))." }
-    $state=''; $token=''; $origin=''; $same=$false; $health=$false; $fps=@()
+    $state=''; $token=''; $origin=''; $same=$false; $health=$false; $fps=@(); $rules=@(); $editable=$false; $accessOK=$false
     foreach ($line in $r.Lines) {
         if ($line -cmatch '^LAM_STATE=(new|active|revoked|quarantine|unmanaged)$') { $state=$Matches[1] }
         elseif ($line -cmatch '^LAM_TOKEN=([0-9a-f]{64})$') { $token=$Matches[1] }
         elseif ($line -cmatch '^LAM_ORIGIN=(local|external)$') { $origin=$Matches[1] }
         elseif ($line -ceq 'LAM_SAME=1') { $same=$true }
         elseif ($line -ceq 'LAM_HEALTH=1') { $health=$true }
+        elseif ($line -cmatch '^LAM_ALLOW=(.+)$') { $rules+=@($Matches[1]) }
+        elseif ($line -ceq 'LAM_ALLOW_EDIT=1') { $editable=$true }
+        elseif ($line -ceq 'LAM_ACCESS_OK=1') { $accessOK=$true }
         elseif ($line -cmatch '^LAM_FP=(SHA256:[A-Za-z0-9+/=]+)$') { $fps+=@($Matches[1]) }
     }
     if (-not $state -or -not $token) { throw 'Unexpected server response; no change attempted.' }
-    return [pscustomobject]@{ State=$state; Token=$token; Origin=$origin; Same=$same; Healthy=$health; Fingerprints=($fps -join ', ') }
+    return [pscustomobject]@{ State=$state; Token=$token; Origin=$origin; Same=$same; Healthy=$health; Fingerprints=($fps -join ', '); AllowRules=$rules; AllowEditable=$editable; AccessOK=$accessOK }
 }
 function Get-Record([string]$Login,[string]$Server) {
     if ($script:Registry.Users.ContainsKey($Login) -and $script:Registry.Users[$Login].Servers.ContainsKey($Server)) { return $script:Registry.Users[$Login].Servers[$Server] }
@@ -1281,6 +1477,77 @@ function Set-Record([string]$Login,[string]$Server,$Connection,[string]$State,[s
     $person.Servers[$Server]=$r
     Save-Registry
 }
+function Show-AllowRules($Check,[string]$Login) {
+    if (-not $Check.AllowRules.Count) { return }
+    Write-Host 'Existing SSH AllowUsers rules (all listed users and addresses):'
+    foreach ($rule in @($Check.AllowRules | Sort-Object -Unique)) {
+        $parts=$rule -split '@',2
+        $source='Any source (subject to other policy)'
+        if ($parts.Count -eq 2) { $source=$parts[1] }
+        $mark=' '; if ($parts[0] -ceq $Login) { $mark='*' }
+        Write-Host ('  {0} {1,-24} {2}' -f $mark,$parts[0],$source)
+    }
+    if (-not $Check.AllowEditable) { Write-Warning 'Complex or included AllowUsers policy; automatic editing is not supported.' }
+}
+function Select-AllowRules($Check,[string]$Login,[string]$Server) {
+    $existing=@($Check.AllowRules | Where-Object { ($_ -split '@',2)[0] -ceq $Login } | Sort-Object -Unique)
+    $addresses=@($Check.AllowRules | ForEach-Object { $p=$_ -split '@',2; if ($p.Count -eq 2) { $p[1] } } | Sort-Object -Unique)
+    $selected=@($existing | ForEach-Object { $p=$_ -split '@',2; if ($p.Count -eq 2) { $p[1] } })
+    $unrestricted=$existing -ccontains $Login
+    if ($addresses.Count -eq 0) { $unrestricted=$true }
+    if (-not $existing.Count -and $addresses.Count -eq 1) { $selected=@($addresses[0]) }
+    while ($true) {
+        Write-Host "Allowed SSH sources for $Login on ${Server}:"
+        for ($i=0; $i -lt $addresses.Count; $i++) {
+            $address=$addresses[$i]
+            $users=@($Check.AllowRules | Where-Object { $_.EndsWith("@$address",[StringComparison]::Ordinal) } | ForEach-Object { ($_ -split '@',2)[0] } | Sort-Object -Unique)
+            $mark=' '; if ($selected -contains $address -and -not $unrestricted) { $mark='x' }
+            Write-Host ('  {0}. [{1}] {2} ({3})' -f ($i+1),$mark,$address,($users -join ', '))
+        }
+        if ($unrestricted) { Write-Host '  [x] Any source (subject to other policy)' }
+        if ($addresses.Count -eq 0 -or $existing -ccontains $Login) { Write-Host '  U. Select unrestricted source' }
+        Write-Host '  N. Add new IP address'
+        Write-Host '  A. Apply selected rules (Enter)'
+        Write-Host '  0. Cancel'
+        $choice=(Read-Host 'Toggle numbers (comma-separated), N, U, A or 0').Trim()
+        if ($choice -eq '0') { return }
+        if ($choice -ieq 'n') {
+            $value=(Read-Host 'New IPv4 or IPv6 address (0 - back)').Trim()
+            if ($value -eq '0') { continue }
+            $ip=$null
+            if ($value -notmatch '^(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]+)$' -or -not [Net.IPAddress]::TryParse($value,[ref]$ip)) { Write-Warning 'Enter a literal IPv4 or IPv6 address.'; continue }
+            if ($value -notmatch ':' -and $ip.ToString() -ne $value) { Write-Warning 'Use canonical dotted-decimal IPv4.'; continue }
+            $canonical=$ip.ToString()
+            $known=@($addresses | Where-Object { $parsed=$null; [Net.IPAddress]::TryParse($_,[ref]$parsed) -and $parsed.Equals($ip) })
+            if ($known.Count) { $canonical=$known[0] } else { $addresses+=@($canonical) }
+            $selected=@(($selected+@($canonical)) | Sort-Object -Unique); $unrestricted=$false; continue
+        }
+        if ($choice -ieq 'u' -and ($addresses.Count -eq 0 -or $existing -ccontains $Login)) { $unrestricted=$true; $selected=@(); continue }
+        if (-not $choice -or $choice -ieq 'a') {
+            $desired=@()
+            if ($unrestricted) { $desired=@($Login) }
+            else { $desired=@($selected | ForEach-Object { "$Login@$_" } | Sort-Object -Unique) }
+            if (-not $desired.Count) { Write-Warning 'Select at least one address; use Revoke to remove all access.'; continue }
+            $add=@($desired | Where-Object { $existing -cnotcontains $_ })
+            $remove=@($existing | Where-Object { $desired -cnotcontains $_ })
+            foreach ($rule in $add) { Write-Host "  + AllowUsers $rule" }
+            foreach ($rule in $remove) { Write-Host "  - AllowUsers $rule" }
+            if (-not $add.Count -and -not $remove.Count) { return [pscustomobject]@{ Changed=$false; Payload='' } }
+            if (-not (Confirm-Yes "Apply only these AllowUsers changes for $Login on ${Server}?")) { continue }
+            return [pscustomobject]@{ Changed=$true; Payload=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($desired -join [char]10))) }
+        }
+        $numbers=@($choice -split '[,\s]+' | Where-Object { $_ })
+        $valid=$true
+        foreach ($number in $numbers) { if ($number -notmatch '^[1-9][0-9]{0,5}$' -or [int]$number -gt $addresses.Count) { $valid=$false; break } }
+        if (-not $valid -or -not $numbers.Count) { Write-Warning 'Invalid selection.'; continue }
+        $unrestricted=$false
+        foreach ($number in @($numbers | Select-Object -Unique)) {
+            $address=$addresses[[int]$number-1]
+            if ($selected -contains $address) { $selected=@($selected | Where-Object { $_ -ne $address }) }
+            else { $selected+=@($address) }
+        }
+    }
+}
 function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
     $old=Get-Record $Login $Server
     $conn=Connect-Profile $Server $old
@@ -1298,6 +1565,7 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
             $check=Inspect-Account $conn $Login $payload
         }
         Write-Host "Account state: $($check.State)"
+        Show-AllowRules $check $Login
         if ($Action -eq 'check') {
             if ($check.State -eq 'active' -and $check.Healthy -and $check.Fingerprints) {
                 if ($old -and $old.Fingerprint -and $old.Fingerprint -ne $check.Fingerprints) { Write-Warning 'Server key differs from registry.'; return 'Failed' }
@@ -1321,6 +1589,27 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
             Offer-PersonalSetup $conn $Key $Login
         }
         $op=$Action
+        $accessPayload=''
+        if ($Action -eq 'grant' -and $check.AllowRules.Count) {
+            if ($check.AllowEditable) {
+                $selection=Select-AllowRules $check $Login $Server
+                if (-not $selection) { return 'Skipped' }
+                if ($selection.Changed) {
+                    $accessPayload=$selection.Payload
+                    if ($check.State -eq 'active') {
+                        if (-not $check.Same) { Write-Warning 'Installed key differs from selected key. Review the key separately before editing access.'; return 'Failed' }
+                        Set-Record $Login $Server $conn 'Pending' $check.Fingerprints 'AllowUsers edit started; verify if interrupted'
+                        $accessResult=Invoke-Remote $conn 'access' $Login $check.Token $accessPayload
+                        if ($accessResult.Code -ne 0) { Write-Warning 'AllowUsers edit failed; review the server.'; return 'Failed' }
+                        $check=Inspect-Account $conn $Login $payload
+                        $accessPayload=''
+                    }
+                }
+            } elseif ($check.State -ne 'active' -or -not $check.AccessOK) {
+                Write-Warning 'Review complex access rules manually before granting access.'
+                return 'Failed'
+            }
+        }
         if ($Action -eq 'revoke') {
             if ($check.State -eq 'new') { Write-Warning 'Account absent. No revocation performed; review this server manually.'; return 'Failed' }
             # Revoked accounts may have incomplete cleanup; run idempotent revocation again.
@@ -1343,7 +1632,7 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
         $fp=$check.Fingerprints
         if ($op -ne 'revoke') { $fp=$Key.Fingerprint }
         Set-Record $Login $Server $conn 'Pending' $fp "$op started; verify if interrupted"
-        $r=Invoke-Remote $conn $op $Login $check.Token $payload
+        $r=Invoke-Remote $conn $op $Login $check.Token $payload -AccessPayload $accessPayload
         if ($r.Code -ne 0) {
             Set-Record $Login $Server $conn 'Pending' $fp "$op failed (exit $($r.Code)); manual verification needed"
             Write-Warning "Operation failed (exit $($r.Code)). Continuing with the next server."; return 'Failed'
@@ -1384,7 +1673,7 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (-not $locked) { throw 'Another instance is using this registry.' }
-    Write-Host '=== Linux administrator management v3.5.0-test.1 ==='
+    Write-Host '=== Linux administrator management v3.5.0-test.3 ==='
     Write-Host 'Ctrl+C - exit. Employee private keys are never requested or transferred.'
     Init-Registry
     while ($true) {
