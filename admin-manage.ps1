@@ -1,4 +1,4 @@
-﻿# Linux administrator management v3.5.0-test.3 - Windows PowerShell 5.1 / PowerShell 7
+﻿# Linux administrator management v3.5.0-test.4 - Windows PowerShell 5.1 / PowerShell 7
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -706,7 +706,7 @@ function Find-EmployeeKeyOwner([string]$Login,[string]$Fingerprint) {
         if ($name -eq $Login) { continue }
         $person=$script:Registry.Users[$name]
         if ($person.KeyFingerprint -ceq $Fingerprint -or @($person.Servers.Values | Where-Object { $_.Fingerprint -ceq $Fingerprint }).Count) {
-            return $name
+            $name
         }
     }
 }
@@ -745,6 +745,36 @@ function Select-Key([string]$Login,[string]$Action) {
             $registered=$null
         }
     }
+
+    # Grant/restore never asks to replace an already registered, validated key.
+    if ($Action -eq 'grant' -and $registered) {
+        Write-Host "Using registered public key for ${Login}: $($registered.Description)"
+        $owners=@(Find-EmployeeKeyOwner $Login $registered.Fingerprint | Sort-Object)
+        if ($owners.Count) { Write-Host "Also registered for: $($owners -join ', '). Server-side duplicate checks still apply." }
+        return $registered
+    }
+    # A missing key can be recovered from another registry entry only when
+    # the fingerprint is already known for the target login.
+    $recovered=$null; $recoveredFrom=''
+    if ($Action -eq 'grant' -and -not $registered -and $person) {
+        $known=@()
+        if ($person.KeyFingerprint) { $known+=@($person.KeyFingerprint) }
+        elseif ($person.Servers) {
+            $known=@($person.Servers.Values | Where-Object { $_.Fingerprint -and $_.State -ne 'Revoked' } | ForEach-Object { $_.Fingerprint } | Sort-Object -Unique)
+        }
+        if ($known.Count -eq 1) {
+            foreach ($name in @($script:Registry.Users.Keys | Sort-Object)) {
+                if ($name -eq $Login) { continue }
+                $other=$script:Registry.Users[$name]
+                if ($other.PublicKey -and $other.KeyFingerprint -ceq $known[0]) {
+                    $candidate=Convert-EmployeePublicKey $other.PublicKey
+                    if ($candidate -and $candidate.Fingerprint -ceq $known[0]) {
+                        $recovered=$candidate; $recoveredFrom=$name; break
+                    }
+                }
+            }
+        }
+    }
     while ($true) {
         $keys=@(Get-ChildItem -LiteralPath $KeyDir -Filter '*.pub' -File | Sort-Object Name)
         $default=-1; $offset=0
@@ -752,13 +782,16 @@ function Select-Key([string]$Login,[string]$Action) {
         if ($registered) {
             Write-Host "1. Use registered key ($($registered.Description))"
             $offset=1
-            if ($Action -eq 'grant') { $default=1 }
+        } elseif ($recovered) {
+            Write-Host "1. Recover matching key from $recoveredFrom ($($recovered.Description))"
+            $offset=1; $default=1
         }
         for ($i=0; $i -lt $keys.Count; $i++) {
             $n=$i+1+$offset
             Write-Host ("{0}. {1}" -f $n,$keys[$i].Name)
             if ($Action -eq 'grant' -and -not $registered -and $keys[$i].Name -eq ($Login+'.pub')) { $default=$n }
         }
+        if ($Action -eq 'grant' -and $default -lt 0 -and $keys.Count -eq 1 -and $offset -eq 0) { $default=1 }
         $pathChoice=$keys.Count+$offset+1
         Write-Host "$pathChoice. Enter a public key file path"
         Write-Host '0. Back'
@@ -766,6 +799,8 @@ function Select-Key([string]$Login,[string]$Action) {
         if ($choice -eq 0) { return }
         if ($registered -and $choice -eq 1) {
             $key=$registered
+        } elseif ($recovered -and $choice -eq 1) {
+            $key=$recovered
         } elseif ($choice -eq $pathChoice) {
             $file=(Read-Host 'Path to employee .pub file (0 - back)').Trim().Trim('"')
             if ($file -eq '0') { continue }
@@ -774,11 +809,26 @@ function Select-Key([string]$Login,[string]$Action) {
             $key=Read-EmployeeKeyFile $keys[$choice-$offset-1].FullName
         }
         if (-not $key) { continue }
-        $owner=Find-EmployeeKeyOwner $Login $key.Fingerprint
-        if ($owner) { Write-Warning "This key is already associated with $owner. Select a different key."; continue }
+        $owners=@(Find-EmployeeKeyOwner $Login $key.Fingerprint | Sort-Object)
+        if ($owners.Count) {
+            Write-Warning "This key is also associated with: $($owners -join ', ')"
+            foreach ($owner in $owners) {
+                $other=$script:Registry.Users[$owner]
+                foreach ($server in @($other.Servers.Keys | Sort-Object)) {
+                    $record=$other.Servers[$server]
+                    if ($record.Fingerprint -ceq $key.Fingerprint) {
+                        Write-Host ('  {0} @ {1} ({2})' -f $owner,$server,$record.State)
+                    }
+                }
+            }
+            Write-Host 'Reuse is intended only for alternate logins of the same person on different servers.'
+            Write-Host 'The server rejects duplicate keys among managed local accounts.'
+            if (-not (Confirm-Yes "Confirm these logins belong to the same person and reuse the public key for $Login?")) { continue }
+        }
         Write-Host "Selected public key: $($key.Description)"
         if ($person -and $person.KeyFingerprint -and $person.KeyFingerprint -cne $key.Fingerprint) {
             Write-Warning "This differs from the registered fingerprint: $($person.KeyFingerprint)"
+            if ($Action -eq 'grant') { Write-Warning 'Use Update SSH key to change a known fingerprint.'; continue }
             if (-not (Confirm-Yes "Use this new public key for $Login?")) { continue }
         }
         return $key
@@ -1619,6 +1669,7 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
                 Set-Record $Login $Server $conn 'Active' $Key.Fingerprint 'Existing access verified'
                 Write-Host '[OK] Key matches; no changes.'; return 'OK'
             }
+            if ($Action -eq 'grant') { Write-Warning 'Installed key differs from selected key. Use Update SSH key to replace it.'; return 'Failed' }
             Write-Host "New fingerprint: $($Key.Fingerprint)"
             Write-Warning 'The current authorized_keys file will be replaced.'
             if (-not (Confirm-Yes "Replace the key for $Login on ${Server}?")) { return 'Skipped' }
@@ -1673,7 +1724,7 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (-not $locked) { throw 'Another instance is using this registry.' }
-    Write-Host '=== Linux administrator management v3.5.0-test.3 ==='
+    Write-Host '=== Linux administrator management v3.5.0-test.4 ==='
     Write-Host 'Ctrl+C - exit. Employee private keys are never requested or transferred.'
     Init-Registry
     while ($true) {
@@ -1693,7 +1744,6 @@ try {
         $key=$null
         if ($action -in @('grant','update')) { $key=Select-Key $login $action; if (-not $key) { continue } }
         $servers=@(Choose-Servers $login $action); if (-not $servers.Count) { continue }
-        if ($key) { Save-SelectedEmployeeKey $login $key }
         if ($action -eq 'revoke') {
             Write-Host "Revoke $login on: $($servers -join ', ')"
             Write-Host 'Managed SSH keys and sudo access will be removed; account and home will be retained. Active user sessions will be terminated where possible.'
@@ -1705,7 +1755,10 @@ try {
                 $i++; Write-Host "`n[$i/$($servers.Count)] $server"
                 try {
                     $status=Process-Server $action $login $server $key
-                    if ($status -eq 'OK') { $ok++ } elseif ($status -eq 'Skipped') { $skipped++ } else { $failed+=@($server) }
+                    if ($status -eq 'OK') {
+                        if ($key) { Save-SelectedEmployeeKey $login $key }
+                        $ok++
+                    } elseif ($status -eq 'Skipped') { $skipped++ } else { $failed+=@($server) }
                 } catch [System.Management.Automation.PipelineStoppedException] { throw }
                 catch [System.IO.IOException] { throw }
                 catch {
