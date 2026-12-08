@@ -1,4 +1,4 @@
-﻿# Linux administrator management v3.5.0-test.6 - Windows PowerShell 5.1 / PowerShell 7
+﻿# Linux administrator management v3.5.0-test.7 - Windows PowerShell 5.1 / PowerShell 7
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -146,7 +146,7 @@ access_at() {
     conf=$(access_config "$name" "$source" "$cfg") || return 1
     read -r -a groups <<< "$(id -nG "$name")" || return 1
     for rule in 'authenticationmethods publickey' 'pubkeyauthentication yes' 'passwordauthentication no' 'usepam yes' 'authorizedkeyscommand none'; do
-        grep -Fxq "$rule" <<< "$conf" || return 1
+        grep -Fxq "$rule" <<< "$conf" || { echo "[WARNING] Expected SSH setting $rule for $name from $actual." >&2; return 1; }
     done
     grep -Eq '^(kbdinteractiveauthentication|challengeresponseauthentication) no$' <<< "$conf" || return 1
     grep -Eq '^authorizedkeysfile (\.ssh/authorized_keys|%h/\.ssh/authorized_keys)$' <<< "$conf" || return 1
@@ -168,8 +168,12 @@ access_at() {
             fi
         done < <(awk -v k="$kind" '$1==k {for(i=2;i<=NF;i++) print $i}' <<< "$conf")
         if [[ $kind == deny* ]]; then
-            (( !matched && !unknown )) || return 1
-        elif (( present && !matched )); then return 1
+            if (( matched )); then echo "[WARNING] SSH $kind blocks $name from $actual." >&2; return 1; fi
+            if (( unknown )); then echo "[WARNING] Cannot verify complex SSH $kind rules for $name from $actual." >&2; return 1; fi
+        elif (( present && !matched )); then
+            if (( unknown )); then echo "[WARNING] Cannot verify complex SSH $kind rules for $name from $actual." >&2
+            else echo "[WARNING] SSH $kind does not permit $name from $actual." >&2; fi
+            return 1
         fi
     done
     return 0
@@ -183,7 +187,7 @@ access_ok() {
         [[ ${rule%%@*} == "$name" ]] || continue
         found=1; source=''
         if [[ $rule == *@* ]]; then
-            if ! literal_rule "$rule"; then bad=1; continue; fi
+            if ! literal_rule "$rule"; then echo "[WARNING] Cannot verify non-literal AllowUsers source: $rule" >&2; bad=1; continue; fi
             source=${rule#*@}
         fi
         if ! access_at "$name" "$source"; then bad=1; fi
@@ -478,15 +482,56 @@ if [[ $op == inspect ]]; then
             while IFS= read -r rule; do printf 'LAM_ALLOW=%s\n' "$rule"; done <<< "$rules"
             if simple_allowlist "$conf"; then echo 'LAM_ALLOW_EDIT=1'; fi
         fi
+    fi
+    if [[ $state == active || $state == revoked ]]; then
+        healthy=1
+        if ! (policy_exists); then
+            echo '[WARNING] Managed SSH or sudo configuration is missing, unsafe or differs from the expected policy.'
+            healthy=0
+        fi
+        shadow_record=$(getent shadow "$u") || shadow_record=''
+        if [[ -z $shadow_record ]]; then
+            echo '[WARNING] Cannot read local password/account expiration state.'
+            healthy=0
+        fi
+        password_field=$(cut -d: -f2 <<< "$shadow_record")
+        expiration_field=$(cut -d: -f8 <<< "$shadow_record")
         if [[ $state == active ]]; then
             if access_ok "$u"; then echo 'LAM_ACCESS_OK=1'
-            else echo '[WARNING] SSH access restrictions or source-specific key-only policy could not be verified.'; fi
+            else
+                echo '[WARNING] SSH access restrictions or source-specific key-only policy could not be verified.'
+                healthy=0
+            fi
+            if ! verify_ssh "$u"; then
+                echo '[WARNING] Managed key-only SSH settings do not match the expected policy at the administrative connection source.'
+                healthy=0
+            fi
+            if ! verify_sudo "$u"; then
+                echo '[WARNING] Expected NOPASSWD: ALL sudo privileges are not effective.'
+                healthy=0
+            fi
+            if [[ -n $shadow_record && $password_field != '!' ]]; then
+                case $password_field in
+                    '') echo '[WARNING] Local password field is empty; expected the disabled password marker (!).';;
+                    '!'*|'*'*) echo '[WARNING] Local password is locked, but the password field differs from the managed disabled marker (!).';;
+                    *) echo '[WARNING] Local password is set; expected the disabled password marker (!). This does not by itself imply SSH password login is enabled.';;
+                esac
+                healthy=0
+            fi
+            if [[ -n $shadow_record && -n $expiration_field ]]; then
+                echo '[WARNING] Account has an expiration date; expected no expiration.'
+                healthy=0
+            fi
+        else
+            if ! verify_deny "$u"; then echo '[WARNING] Managed DenyGroups restriction is not effective.'; healthy=0; fi
+            if [[ $expiration_field != 0 ]]; then echo '[WARNING] Revoked account is not expired as expected.'; healthy=0; fi
+            if [[ -s $TMP/current ]]; then echo '[WARNING] Revoked account still has authorized SSH keys.'; healthy=0; fi
+            if sudo -n -l -U "$u" >/dev/null 2>&1; then echo '[WARNING] Revoked account still has sudo privileges.'; healthy=0; fi
+            if pgrep -u "$(id -u "$u")" >/dev/null 2>&1; then echo '[WARNING] Revoked account still has running processes.'; healthy=0; fi
         fi
-    fi
-    if [[ $state == active ]]; then
-        if access_ok "$u" && policy_exists && verify_ssh "$u" && verify_sudo "$u" && [[ $(getent shadow "$u" | cut -d: -f2) == '!' ]] && [[ -z $(getent shadow "$u" | cut -d: -f8) ]]; then echo 'LAM_HEALTH=1'; else echo 'LAM_HEALTH=0'; fi
-    elif [[ $state == revoked ]]; then
-        if policy_exists && verify_deny "$u" && [[ $(getent shadow "$u" | cut -d: -f8) == 0 ]] && [[ ! -s $TMP/current ]] && ! sudo -n -l -U "$u" >/dev/null 2>&1 && ! pgrep -u "$(id -u "$u")" >/dev/null 2>&1; then echo 'LAM_HEALTH=1'; else echo 'LAM_HEALTH=0'; fi
+        printf 'LAM_HEALTH=%s\n' "$healthy"
+    elif [[ $state == quarantine ]]; then
+        echo '[WARNING] Account is in both managed groups; access remains quarantined.'
     fi
     if [[ -n $payload ]]; then
         validate_new_key "$payload"
@@ -1620,6 +1665,9 @@ function Process-Server([string]$Action,[string]$Login,[string]$Server,$Key) {
             if ($check.State -eq 'revoked' -and $check.Healthy -and $old -and $old.State -eq 'Revoked') { Write-Host '[OK] Managed access is revoked.'; return 'OK' }
             if ($check.State -eq 'new') { Write-Warning 'Account does not exist. Registry not changed.' }
             elseif ($check.Origin -eq 'external') { Write-Warning 'Existing non-local account (NSS/directory service); not covered by the local-account policy. Registry not changed.' }
+            elseif (-not $check.Healthy -and $check.State -in @('active','revoked','quarantine')) { Write-Warning 'Account failed one or more checks above. Registry not changed.' }
+            elseif ($check.State -eq 'active' -and -not $check.Fingerprints) { Write-Warning 'No recognized authorized SSH public key found. Registry not changed.' }
+            elseif ($check.State -eq 'revoked') { Write-Warning 'Server reports revoked access, but the registry does not match.' }
             else { Write-Warning 'Unexpected account or policy state. Registry not changed.' }
             return 'Failed'
         }
@@ -1722,7 +1770,7 @@ $locked=$false
 try {
     try { $locked=$mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked=$true }
     if (-not $locked) { throw 'Another instance is using this registry.' }
-    Write-Host '=== Linux administrator management v3.5.0-test.6 ==='
+    Write-Host '=== Linux administrator management v3.5.0-test.7 ==='
     Write-Host 'Ctrl+C - exit. Employee private keys are never requested or transferred.'
     Init-Registry
     while ($true) {
