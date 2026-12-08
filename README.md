@@ -131,3 +131,5 @@ When reporting a problem, include the script version, PowerShell and OpenSSH ver
 ## License
 
 Released under the [MIT License](LICENSE).
+
+Maxima Pridex is a brand of MTG. Business Solutions.
