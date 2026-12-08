@@ -4,7 +4,7 @@
 
 Manage personal local Linux administrator accounts on multiple servers from a Windows workstation using PowerShell and OpenSSH. No management agent or permanent management scripts are required on the servers.
 
-**Status:** v3.5.0-test.9 — preview. The tool has been developed through practical deployments, but has not undergone a comprehensive compatibility or security audit. Test on a disposable VM before production use.
+**Status:** v3.5.0 — stable version. The tool has been developed through practical deployments, but has not undergone a comprehensive compatibility or security audit. Test on a disposable VM before production use.
 
 ## Features
 
@@ -89,7 +89,7 @@ When upgrading from `admin-manage.ps1`, close the old script and run `linux-admi
 
 `linux-admin-manage.psd1` is generated next to the script and loaded as data with `Import-PowerShellDataFile`. It contains the chosen group, employee logins, normalized public keys and fingerprints, connection details, per-server states and timestamps. It does not contain passwords or private-key contents.
 
-For **Grant / restore**, the registered public key is offered by default. If none is registered, a local `<login>.pub` is suggested when available; another local file or any explicit `.pub` path can be selected. **Update SSH key** requires an explicit key choice (the registered key can be selected to finish an interrupted update). The key is validated and saved in the registry after a successful server operation. The registered key is the selected key, not proof of installation: each server retains its own state and fingerprint. **Revoke** and **Check** do not require a key file or key selection. Original `.pub` files are never copied, modified or deleted. Own SSH keys stay in their original location.
+For **Grant / restore**, a valid registered public key is reused automatically. If none is registered, a local `<login>.pub` is suggested when available; another local file or any explicit `.pub` path can be selected. **Update SSH key** requires an explicit key choice (the registered key can be selected to finish an interrupted update). The key is validated and saved in the registry after a successful server operation. The registered key is the selected key, not proof of installation: each server retains its own state and fingerprint. **Revoke** and **Check** do not require a key file or key selection. Original `.pub` files are never copied, modified or deleted. Own SSH keys stay in their original location. The same public key can be used on different servers; grant and key-update operations reject duplicate keys belonging to other managed accounts on the same server. Automatic editing of literal IP-based AllowUsers rules requires Python 3 on the server.
 
 On first start with a schema 1 registry, the script creates a local `linux-admin-manage.psd1.schema1.*.bak` backup, imports only legacy public keys whose fingerprints match, and upgrades to schema 2. Missing or changed keys are reported; existing server records are retained and a correct `.pub` can be imported later. Keep the backup for rollback; older versions cannot open schema 2.
 
@@ -112,7 +112,7 @@ It also uses transient runtime files and a lock under `/run`. Existing conflicti
 
 ## Security and limitations
 
-A nonempty local password is reported as a warning, not a failed SSH policy check. Managed SSH access must still use public keys only. New managed accounts have password authentication disabled locally; empty password fields fail the check. Firewall and network restrictions are not audited by the tool.
+A configured, unlocked local password is reported as a warning, not a failed SSH policy check. Managed SSH access must still use public keys only. New managed accounts have password authentication disabled locally; empty password fields fail the check. Firewall and network restrictions are not audited by the tool.
 
 - **Full sudo is equivalent to root.** Use this tool only for trusted administrators. Revocation is not a guarantee against a previously privileged person who created alternative accounts, keys, services or root processes. Review the host independently after offboarding; rebuild if trust is lost.
 - This is not a privileged access management system or tamper-resistant audit system. A root administrator can modify local logs and policies.
